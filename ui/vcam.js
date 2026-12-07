@@ -1,6 +1,7 @@
-// Camera Studio — Modo Câmera (VCam) para celular (iPhone / Android) e WebXR 6DoF.
-// Permite segurar o celular como câmera/monitor, mirar com o giroscópio real,
-// andar/orbitar pela cena pelo polegar e gravar keyframes ou takes contínuos (● REC).
+// Camera Studio — Modo Câmera (VCam) mobile-first para iPhone / Android + Visual SLAM 6DoF.
+// Visual limpo estilo app de câmera profissional: visor livre, seletor [Toque | Giro | Caminhar],
+// lente em 1 toque, painel ⚙ Ajustes (mira, calibração de sala, chão, estabilizador, exportar)
+// e barra de gravação (+ Key / ● REC / ▶ Rever).
 
 import * as THREE from "three";
 
@@ -53,7 +54,6 @@ function getScreenOrientationRad() {
   return THREE.MathUtils.degToRad(angle);
 }
 
-// Converte alpha/beta/gamma do DeviceOrientationEvent em yaw/pitch em mundo Three.js.
 function deviceEulerToYawPitch(alphaDeg, betaDeg, gammaDeg) {
   const alpha = THREE.MathUtils.degToRad(alphaDeg || 0);
   const beta = THREE.MathUtils.degToRad(betaDeg || 0);
@@ -82,10 +82,7 @@ function camToYawPitch(pos, tgt) {
 function applyYawPitch(pos, tgt, yaw, pitch, dist) {
   const cp = Math.cos(pitch);
   const sp = Math.sin(pitch);
-  const fx = -Math.sin(yaw) * cp;
-  const fy = sp;
-  const fz = -Math.cos(yaw) * cp;
-  tgt.set(pos.x + fx * dist, pos.y + fy * dist, pos.z + fz * dist);
+  tgt.set(pos.x - Math.sin(yaw) * cp * dist, pos.y + sp * dist, pos.z - Math.cos(yaw) * cp * dist);
 }
 
 const SMOOTH_LEVELS = {
@@ -93,6 +90,7 @@ const SMOOTH_LEVELS = {
   gimbal: { label: "Gimbal", rate: 8 },
   tripod: { label: "Tripé", rate: 3.5 }
 };
+const LENS_CYCLE = [18, 24, 35, 50, 85];
 
 export function createVCam(api) {
   const root = document.createElement("div");
@@ -100,22 +98,30 @@ export function createVCam(api) {
   root.className = "hidden";
   root.innerHTML = `
     <div class="vcam-top">
-      <div class="vcam-group">
-        <button id="vcamPrev" class="icon" title="Plano anterior">◀</button>
+      <div class="vcam-group vcam-shot-nav">
+        <button id="vcamPrev" class="icon" aria-label="Plano anterior">◀</button>
         <span id="vcamShotLabel" class="vcam-pill">S01</span>
-        <button id="vcamNext" class="icon" title="Próximo plano">▶</button>
-        <span id="vcamTime" class="vcam-mono">00.00s</span>
+        <span id="vcamTime" class="vcam-mono">0.0s</span>
+        <button id="vcamNext" class="icon" aria-label="Próximo plano">▶</button>
       </div>
-      <div class="vcam-group">
-        <div id="vcamLenses" class="vcam-lenses"></div>
-        <select id="vcamAim" title="Mirar em"></select>
-        <button id="vcamGyroBtn" title="Usa o giroscópio do celular para girar a câmera">Giroscópio</button>
-        <button id="vcamXrBtn" title="Caminhar fisicamente na cena usando a câmera traseira (Visual SLAM 6DoF, direto no Safari/Chrome)">🚶 Caminhar</button>
-        <button id="vcamFloorBtn" class="hidden" title="Altura fixa no chão (evita flutuar) ou altura livre 1:1">Chão: 1.55m</button>
-        <button id="vcamCalibBtn" class="hidden" title="Calibrar proporção da sua sala e altura dos olhos">📐 Calibrar</button>
-        <button id="vcamZeroBtn" class="hidden" title="Recalibra posição e frente da câmera">Zerar</button>
-        <button id="vcamExitBtn" class="danger">✕ Sair</button>
+
+      <div class="vcam-group vcam-sensor-seg" role="tablist" aria-label="Modo de controle">
+        <button id="vcamModeTouch" class="on" title="Controlar por toque e joystick">Toque</button>
+        <button id="vcamGyroBtn" title="Mirar com o giroscópio do celular">Giro</button>
+        <button id="vcamXrBtn" title="Caminhar fisicamente na cena (SLAM 6DoF)">🚶 Caminhar</button>
       </div>
+
+      <div class="vcam-group vcam-actions">
+        <button id="vcamLensBtn" class="vcam-lens-btn" title="Toque para trocar a lente">24mm</button>
+        <button id="vcamSettingsBtn" title="Mira, calibração de sala, altura e exportação">⚙</button>
+        <button id="vcamExitBtn" title="Voltar para a timeline">Timeline</button>
+      </div>
+    </div>
+
+    <div id="vcamSubBar" class="vcam-sub hidden">
+      <button id="vcamFloorBtn" class="hidden" title="Alternar altura no chão">Chão 1.55m</button>
+      <button id="vcamCalibBtn" class="hidden" title="Calibrar proporção da sua sala">📐 Calibrar</button>
+      <button id="vcamZeroBtn" class="hidden" title="Recalibrar frente / origem">⌖ Zerar</button>
     </div>
 
     <div class="vcam-sides">
@@ -127,45 +133,83 @@ export function createVCam(api) {
         <div id="vcamJoy" class="vcam-joy" aria-label="Mover câmera">
           <div class="vcam-joy-ring"></div>
           <div id="vcamJoyKnob" class="vcam-joy-knob"></div>
-          <span class="vcam-joy-lbl">mover</span>
-        </div>
-        <div class="vcam-mini-row">
-          <button id="vcamSpeedBtn" title="Velocidade de deslocamento">Vel: 1×</button>
-          <button id="vcamSmoothBtn" title="Estabilização do giroscópio">Gimbal</button>
         </div>
       </div>
 
       <div class="vcam-right">
-        <button id="vcamUpBtn" class="vcam-ped" title="Subir câmera">▲<small>subir</small></button>
-        <button id="vcamDownBtn" class="vcam-ped" title="Descer câmera">▼<small>descer</small></button>
+        <button id="vcamUpBtn" class="vcam-ped" aria-label="Subir câmera">▲</button>
+        <button id="vcamDownBtn" class="vcam-ped" aria-label="Descer câmera">▼</button>
       </div>
     </div>
 
     <div class="vcam-bottom">
-      <button id="vcamUndoBtn" class="icon" title="Desfazer">↶</button>
-      <button id="vcamPlayBtn" title="Rever o plano atual">▶ Rever</button>
-      <button id="vcamKeyBtn" title="Grava um keyframe na posição atual">+ Keyframe</button>
-      <button id="vcamRecBtn" class="vcam-rec" title="Grava seu movimento ao vivo durante o plano">● REC take</button>
+      <button id="vcamUndoBtn" class="vcam-round" title="Desfazer">↶</button>
+      <button id="vcamPlayBtn" class="vcam-pill-btn" title="Rever plano atual">▶ Rever</button>
+      <button id="vcamKeyBtn" class="vcam-pill-btn" title="Gravar posição atual como keyframe">+ Key</button>
+      <button id="vcamRecBtn" class="vcam-rec" title="Gravar movimento ao vivo">● REC</button>
     </div>
 
-    <div id="vcamCalib" class="hidden">
-      <h4><span>📐 Calibrar espaço de caminhada</span><button id="vcamCalibClose" class="icon">✕</button></h4>
+    <!-- Folha de ajustes (mira, lentes, velocidade, estabilizador, exportar) -->
+    <div id="vcamSheet" class="vcam-sheet hidden">
+      <div class="vcam-sheet-h"><b>Ajustes da câmera</b><button id="vcamSheetClose" class="icon">✕</button></div>
 
       <div class="vcam-cbox">
-        <div class="vcam-crow"><b>1. Medir caminhando (mais preciso)</b><span id="vcamAbStatus" class="vcam-mono">—</span></div>
-        <div class="vcam-cinfo">Fique numa ponta do seu espaço real, marque <b>A</b>, caminhe até a outra ponta e marque <b>B</b>. A proporção da cena 3D ajusta sozinha.</div>
-        <div class="vcam-cbtns">
-          <button id="vcamMarkA">1. Marcar Ponto A</button>
-          <button id="vcamMarkB" class="primary" disabled>2. Cheguei no Ponto B</button>
+        <div class="vcam-crow"><b>Lente</b><span id="vcamSheetLens" class="vcam-mono">24mm</span></div>
+        <div id="vcamLenses" class="vcam-cbtns"></div>
+      </div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>Mirar câmera em</b></div>
+        <div id="vcamAimChips" class="vcam-cbtns"></div>
+      </div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow">
+          <span>Velocidade joystick</span>
+          <button id="vcamSpeedBtn">1×</button>
+        </div>
+        <div class="vcam-crow">
+          <span>Estabilização</span>
+          <button id="vcamSmoothBtn">Gimbal</button>
+        </div>
+        <div class="vcam-crow">
+          <span>Formato</span>
+          <select id="vcamAspect">
+            <option value="1920x1080">16:9 (Horizontal)</option>
+            <option value="1080x1920">9:16 (Vertical)</option>
+            <option value="1080x1350">4:5 (Feed)</option>
+            <option value="1080x1080">1:1 (Quadrado)</option>
+          </select>
         </div>
       </div>
 
       <div class="vcam-cbox">
-        <div class="vcam-crow"><b>2. Ou informe o tamanho do seu espaço</b><span id="vcamRoomRead" class="vcam-mono">3.0m → 2.0×</span></div>
+        <div class="vcam-cbtns">
+          <button id="vcamOpenCalibBtn">📐 Calibrar espaço</button>
+          <button id="vcamExportBtn" class="primary">Exportar ZIP</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Folha de calibração de espaço (Ponto A→B + metragem + altura no chão) -->
+    <div id="vcamCalib" class="vcam-sheet hidden">
+      <div class="vcam-sheet-h"><b>📐 Calibrar espaço</b><button id="vcamCalibClose" class="icon">✕</button></div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>1. Medir caminhando</b><span id="vcamAbStatus" class="vcam-mono">—</span></div>
+        <div class="vcam-cinfo">Fique numa ponta do espaço, marque <b>A</b>, caminhe até a outra ponta e marque <b>B</b>.</div>
+        <div class="vcam-cbtns">
+          <button id="vcamMarkA">1. Ponto A</button>
+          <button id="vcamMarkB" class="primary" disabled>2. Ponto B</button>
+        </div>
+      </div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>2. Tamanho da sua sala</b><span id="vcamRoomRead" class="vcam-mono">3.0m → 1.8×</span></div>
         <div class="vcam-crow">
           <span>Sua sala</span>
           <input id="vcamRoomRange" type="range" min="1.0" max="8.0" step="0.2" value="3.0">
-          <span id="vcamSceneSpan" class="vcam-mono">cena 5.6m</span>
+          <span id="vcamSceneSpan" class="vcam-mono">cena 5.7m</span>
         </div>
         <div class="vcam-crow">
           <span>Altura chão</span>
@@ -181,7 +225,7 @@ export function createVCam(api) {
   const $v = (sel) => root.querySelector(sel);
   const state = {
     active: false,
-    moveMode: "walk", // "walk" | "orbit"
+    moveMode: "walk",
     speedIdx: 1,
     speeds: [0.5, 1.0, 2.0],
     smoothKey: "gimbal",
@@ -194,14 +238,13 @@ export function createVCam(api) {
     curPitch: 0,
     focusDist: 2.0,
     joy: { active: false, id: null, x: 0, y: 0 },
-    pedestal: 0, // -1 | 0 | 1
+    pedestal: 0,
     recording: false,
     recShot: 0,
     recStart: 0,
     recDur: 0,
     recSamples: [],
     recLastSample: -1,
-    // Visual SLAM 6DoF (8th Wall self-hosted — funciona no Safari/Chrome do iPhone sem app!)
     slamOn: false,
     slamLoading: false,
     slamCanvas: null,
@@ -217,7 +260,7 @@ export function createVCam(api) {
     slamLastRawPos: null,
     slamScale: 1.8,
     slamRoomMeters: 3.0,
-    slamHeightMode: "floor", // "floor" (1.55m) | "low" (1.15m) | "free" (1:1 vertical)
+    slamHeightMode: "floor",
     slamFloorY: 1.55,
     slamKeepInside: true,
     calibPointA: null
@@ -265,9 +308,9 @@ export function createVCam(api) {
     if (b.maxZ - b.minZ > margin * 2.5) v.z = clamp(v.z, b.minZ + margin, b.maxZ - margin);
   }
 
-  // ---------- controles de lente e mira ----------
+  // ---------- lentes e mira (dentro de ⚙ Ajustes + botão rápido no topo) ----------
   const lensBox = $v("#vcamLenses");
-  for (const mm of [24, 35, 50, 85]) {
+  for (const mm of LENS_CYCLE) {
     const b = document.createElement("button");
     b.textContent = mm + "mm";
     b.dataset.mm = mm;
@@ -278,25 +321,39 @@ export function createVCam(api) {
     lensBox.appendChild(b);
   }
 
+  $v("#vcamLensBtn").onclick = () => {
+    const cur = Math.round(api.currentPose().mm);
+    const next = LENS_CYCLE.find((m) => m > cur + 1) || LENS_CYCLE[0];
+    api.setLens(next);
+    syncUI();
+    api.toast(`Lente ${next}mm`, 1200);
+  };
+
   function populateTargets() {
     const info = api.getSceneInfo() || {};
-    const sel = $v("#vcamAim");
-    const opts = [`<option value="">Mirar…</option>`];
-    for (const [id, lt] of Object.entries(info.lookTargets || {})) {
-      opts.push(`<option value="${id}">${lt.label || id}</option>`);
+    const box = $v("#vcamAimChips");
+    box.innerHTML = "";
+    const list = [
+      ...Object.entries(info.lookTargets || {}).map(([id, lt]) => ({ id, label: lt.label || id })),
+      { id: "__center__", label: "Centro" }
+    ];
+    for (const item of list) {
+      const b = document.createElement("button");
+      b.textContent = item.label;
+      b.onclick = () => {
+        api.aimAtTarget(item.id);
+        calibrateGyroNow();
+        if (state.slamOn) state.slamCalibrated = false;
+        closeSheets();
+      };
+      box.appendChild(b);
     }
-    opts.push(`<option value="__center__">Centro</option>`);
-    sel.innerHTML = opts.join("");
   }
 
-  $v("#vcamAim").addEventListener("change", (e) => {
-    const id = e.target.value;
-    e.target.value = "";
-    if (!id) return;
-    api.aimAtTarget(id);
-    calibrateGyroNow();
-    if (state.slamOn) state.slamCalibrated = false;
-  });
+  function closeSheets() {
+    $v("#vcamSheet").classList.add("hidden");
+    $v("#vcamCalib").classList.add("hidden");
+  }
 
   // ---------- giroscópio ----------
   function onDeviceOrientation(e) {
@@ -352,25 +409,15 @@ export function createVCam(api) {
     state.gyroCalibrated = false;
     calibrateGyroNow();
     window.addEventListener("deviceorientation", onDeviceOrientation, true);
-    $v("#vcamGyroBtn").classList.add("on");
     updateSensorButtons();
-    api.toast("Giroscópio ativo · mova o celular para mirar", 2400);
+    api.toast("Giroscópio ativo · mova o celular para mirar", 2200);
   }
 
   function stopGyro() {
     if (!state.gyroOn) return;
     state.gyroOn = false;
     window.removeEventListener("deviceorientation", onDeviceOrientation, true);
-    $v("#vcamGyroBtn").classList.remove("on");
     updateSensorButtons();
-  }
-
-  function updateSensorButtons() {
-    $v("#vcamZeroBtn").classList.toggle("hidden", !state.gyroOn && !state.slamOn);
-    $v("#vcamCalibBtn").classList.toggle("hidden", !state.slamOn);
-    $v("#vcamFloorBtn").classList.toggle("hidden", !state.slamOn);
-    updateFloorBtnLabel();
-    updateCalibReadout();
   }
 
   function defaultEyeHeight() {
@@ -381,8 +428,7 @@ export function createVCam(api) {
   function updateFloorBtnLabel() {
     const b = $v("#vcamFloorBtn");
     if (!b) return;
-    if (state.slamHeightMode === "free") b.textContent = "Altura: livre";
-    else b.textContent = `Chão: ${state.slamFloorY.toFixed(2)}m`;
+    b.textContent = state.slamHeightMode === "free" ? "Altura livre" : `Chão ${state.slamFloorY.toFixed(2)}m`;
   }
 
   function updateCalibReadout() {
@@ -396,10 +442,22 @@ export function createVCam(api) {
     $v("#vcamKeepInside").checked = state.slamKeepInside;
   }
 
-  // ---------- Visual SLAM 6DoF (8th Wall — caminhar fisicamente no Safari/Chrome do iPhone!) ----------
+  function updateSensorButtons() {
+    $v("#vcamModeTouch").classList.toggle("on", !state.gyroOn && !state.slamOn);
+    $v("#vcamGyroBtn").classList.toggle("on", state.gyroOn);
+    $v("#vcamXrBtn").classList.toggle("on", state.slamOn);
+    const showSub = state.gyroOn || state.slamOn;
+    $v("#vcamSubBar").classList.toggle("hidden", !showSub);
+    $v("#vcamZeroBtn").classList.toggle("hidden", !showSub);
+    $v("#vcamCalibBtn").classList.toggle("hidden", !state.slamOn);
+    $v("#vcamFloorBtn").classList.toggle("hidden", !state.slamOn);
+    updateFloorBtnLabel();
+    updateCalibReadout();
+  }
+
+  // ---------- Visual SLAM 6DoF (8th Wall) ----------
   function calibrateSlamFromPose(rawPos, rawRot) {
     const free = api.getFree();
-    // Ao calibrar, mantém a câmera plantada na altura natural do chão (sem flutuar)
     if (state.slamHeightMode !== "free") {
       const dy = state.slamFloorY - free.pos.y;
       free.pos.y = state.slamFloorY;
@@ -437,7 +495,7 @@ export function createVCam(api) {
   async function toggleSlam() {
     if (state.slamOn) {
       stopSlam();
-      api.toast("Caminhar 6DoF encerrado");
+      api.toast("Modo Caminhar encerrado");
       return;
     }
     if (state.slamLoading) return;
@@ -449,7 +507,6 @@ export function createVCam(api) {
       api.toast("Este navegador não liberou acesso à câmera traseira.", 3800);
       return;
     }
-    // IMPORTANTE no iOS: pedir permissão de movimento/orientação SINCRONAMENTE no toque, antes de qualquer fetch!
     try {
       if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
         await DeviceOrientationEvent.requestPermission();
@@ -465,7 +522,6 @@ export function createVCam(api) {
     try {
       stopGyro();
       api.enterFree();
-      // Coloca imediatamente o operador em pé no chão (altura natural dos olhos/peito)
       state.slamHeightMode = "floor";
       if (!(state.slamFloorY >= 0.8 && state.slamFloorY <= 2.0)) state.slamFloorY = defaultEyeHeight();
       const free = api.getFree();
@@ -505,13 +561,11 @@ export function createVCam(api) {
             state.slamLastRawPos = { x: p.x, y: p.y, z: p.z };
             if (!state.slamCalibrated) {
               calibrateSlamFromPose(p, r);
-              api.toast(`No chão (${state.slamFloorY.toFixed(2)}m · ${state.slamScale.toFixed(1)}×) · caminhe devagar!`, 2800);
+              api.toast(`No chão (${state.slamFloorY.toFixed(2)}m) · caminhe devagar!`, 2600);
             }
             const sc = state.slamScale;
-            // Deslocamento horizontal no plano do chão (multiplicado pela proporção calibrada)
             tmpDelta.set(p.x - state.slamOriginPos.x, 0, p.z - state.slamOriginPos.z);
             tmpDelta.applyQuaternion(state.slamAlignQuat).multiplyScalar(sc);
-            // Altura Y: travada no chão por padrão (zero flutuação); no modo "livre" usa 1:1 real (sem multiplicar por sc)
             const targetY =
               state.slamHeightMode === "free"
                 ? clamp(state.slamBaseCamPos.y + (p.y - state.slamOriginPos.y), 0.35, 2.45)
@@ -530,8 +584,7 @@ export function createVCam(api) {
       ]);
 
       state.slamOn = true;
-      btn.classList.add("on");
-      btn.textContent = "🚶 6DoF ON";
+      btn.textContent = "🚶 6DoF";
       updateSensorButtons();
 
       const canvas = ensureSlamCanvas();
@@ -543,7 +596,7 @@ export function createVCam(api) {
       });
     } catch (err) {
       stopSlam();
-      api.toast("Não foi possível iniciar Caminhar 6DoF: " + (err && err.message ? err.message : String(err)), 4500);
+      api.toast("Não foi possível iniciar Caminhar: " + (err && err.message ? err.message : String(err)), 4500);
     } finally {
       state.slamLoading = false;
       if (!state.slamOn) btn.textContent = "🚶 Caminhar";
@@ -563,16 +616,14 @@ export function createVCam(api) {
         window.XR8.clearCameraPipelineModules();
       }
     } catch (_) {}
-    const btn = $v("#vcamXrBtn");
-    btn.classList.remove("on");
-    btn.textContent = "🚶 Caminhar";
+    $v("#vcamXrBtn").textContent = "🚶 Caminhar";
     updateSensorButtons();
   }
 
-  // ---------- joystick de polegar (multi-touch) ----------
+  // ---------- joystick de polegar ----------
   const joyEl = $v("#vcamJoy");
   const knobEl = $v("#vcamJoyKnob");
-  const JOY_R = 46;
+  const JOY_R = 40;
 
   function updateJoyVisual() {
     knobEl.style.transform = `translate(${state.joy.x * JOY_R}px, ${state.joy.y * JOY_R}px)`;
@@ -619,7 +670,6 @@ export function createVCam(api) {
   joyEl.addEventListener("pointerup", endJoy);
   joyEl.addEventListener("pointercancel", endJoy);
 
-  // Pedestal subir / descer
   function bindPedestal(btn, dir) {
     btn.addEventListener("pointerdown", (e) => {
       e.preventDefault();
@@ -637,24 +687,12 @@ export function createVCam(api) {
   bindPedestal($v("#vcamUpBtn"), 1);
   bindPedestal($v("#vcamDownBtn"), -1);
 
-  // Modo andar / orbitar
   $v("#vcamMoveMode").addEventListener("click", (e) => {
     const b = e.target.closest("button[data-mode]");
     if (!b) return;
     state.moveMode = b.dataset.mode;
     for (const c of $v("#vcamMoveMode").children) c.classList.toggle("on", c === b);
-    $v(".vcam-joy-lbl").textContent = state.moveMode === "orbit" ? "orbitar" : "mover";
   });
-
-  $v("#vcamSpeedBtn").onclick = () => {
-    state.speedIdx = (state.speedIdx + 1) % state.speeds.length;
-    $v("#vcamSpeedBtn").textContent = `Vel: ${state.speeds[state.speedIdx]}×`;
-  };
-  $v("#vcamSmoothBtn").onclick = () => {
-    const order = ["hand", "gimbal", "tripod"];
-    state.smoothKey = order[(order.indexOf(state.smoothKey) + 1) % order.length];
-    $v("#vcamSmoothBtn").textContent = SMOOTH_LEVELS[state.smoothKey].label;
-  };
 
   // ---------- gravação de take ao vivo (● REC) ----------
   function pushSample(localT) {
@@ -670,6 +708,7 @@ export function createVCam(api) {
   }
 
   function startTakeRec() {
+    closeSheets();
     const loc = api.locateCurrentShot();
     const shot = api.getPlan().shots[loc.index];
     api.enterFree();
@@ -683,15 +722,15 @@ export function createVCam(api) {
     api.seek(loc.start, { toPlan: false });
     pushSample(0);
     $v("#vcamRecBtn").classList.add("recording");
-    $v("#vcamRecBtn").textContent = "■ Parar (0.0s)";
-    api.toast(`Gravando take em S${String(loc.index + 1).padStart(2, "0")} (${shot.duration}s)…`, 2000);
+    $v("#vcamRecBtn").textContent = "■ 0.0s";
+    api.toast(`Gravando S${String(loc.index + 1).padStart(2, "0")} (${shot.duration}s)…`, 1800);
   }
 
   function finishTakeRec() {
     if (!state.recording) return;
     state.recording = false;
     $v("#vcamRecBtn").classList.remove("recording");
-    $v("#vcamRecBtn").textContent = "● REC take";
+    $v("#vcamRecBtn").textContent = "● REC";
     if (state.recSamples.length < 2) {
       api.toast("Take muito curto (nada alterado)");
       return;
@@ -702,15 +741,21 @@ export function createVCam(api) {
     keys[keys.length - 1].curve = "stop";
     api.applyShotKeys(state.recShot, keys);
     api.seek(state.recStart, { toPlan: true });
-    api.toast(`Take gravado (${keys.length} keyframes)! Toque ▶ Rever para conferir.`, 3200);
+    api.toast(`Take gravado (${keys.length} keyframes)! Toque ▶ Rever.`, 3000);
   }
 
   // ---------- botões ----------
+  $v("#vcamModeTouch").onclick = () => {
+    stopGyro();
+    if (state.slamOn) stopSlam();
+    api.toast("Controle por toque e joystick");
+  };
   $v("#vcamGyroBtn").onclick = toggleGyro;
+  $v("#vcamXrBtn").onclick = toggleSlam;
   $v("#vcamZeroBtn").onclick = () => {
     if (state.slamOn) {
       state.slamCalibrated = false;
-      api.toast("Origem 6DoF zerada na posição atual");
+      api.toast("Origem zerada na posição atual");
     } else {
       calibrateGyroNow();
       api.toast("Frente recalibrada");
@@ -737,34 +782,70 @@ export function createVCam(api) {
       }
       api.markDirty();
     }
-    api.toast(
-      state.slamHeightMode === "free"
-        ? "Altura livre (1:1 real · agachar/levantar acompanha)"
-        : `Altura travada no chão (${state.slamFloorY.toFixed(2)}m)`
-    );
+    api.toast(state.slamHeightMode === "free" ? "Altura livre (1:1 real)" : `Chão travado em ${state.slamFloorY.toFixed(2)}m`);
+  };
+
+  $v("#vcamSettingsBtn").onclick = () => {
+    const sh = $v("#vcamSheet");
+    const opening = sh.classList.contains("hidden");
+    closeSheets();
+    if (opening) {
+      populateTargets();
+      syncUI();
+      sh.classList.remove("hidden");
+    }
+  };
+  $v("#vcamSheetClose").onclick = closeSheets;
+  $v("#vcamOpenCalibBtn").onclick = () => {
+    closeSheets();
+    updateCalibReadout();
+    $v("#vcamCalib").classList.remove("hidden");
   };
   $v("#vcamCalibBtn").onclick = () => {
-    updateCalibReadout();
-    $v("#vcamCalib").classList.toggle("hidden");
+    const c = $v("#vcamCalib");
+    const opening = c.classList.contains("hidden");
+    closeSheets();
+    if (opening) {
+      updateCalibReadout();
+      c.classList.remove("hidden");
+    }
   };
-  $v("#vcamCalibClose").onclick = () => $v("#vcamCalib").classList.add("hidden");
+  $v("#vcamCalibClose").onclick = closeSheets;
+
+  $v("#vcamSpeedBtn").onclick = () => {
+    state.speedIdx = (state.speedIdx + 1) % state.speeds.length;
+    $v("#vcamSpeedBtn").textContent = `${state.speeds[state.speedIdx]}×`;
+  };
+  $v("#vcamSmoothBtn").onclick = () => {
+    const order = ["hand", "gimbal", "tripod"];
+    state.smoothKey = order[(order.indexOf(state.smoothKey) + 1) % order.length];
+    $v("#vcamSmoothBtn").textContent = SMOOTH_LEVELS[state.smoothKey].label;
+  };
+  $v("#vcamAspect").addEventListener("change", (e) => {
+    const [w, h] = e.target.value.split("x").map(Number);
+    api.setAspect(w, h);
+  });
+  $v("#vcamExportBtn").onclick = () => {
+    closeSheets();
+    close();
+    api.triggerExport();
+  };
+
   $v("#vcamMarkA").onclick = () => {
     if (!state.slamLastRawPos) {
-      api.toast("Mova o celular um pouco primeiro para o rastreamento travar.", 3000);
+      api.toast("Ative 🚶 Caminhar e mova o celular um pouco primeiro.", 3000);
       return;
     }
     state.calibPointA = { ...state.slamLastRawPos };
     $v("#vcamMarkB").disabled = false;
-    $v("#vcamAbStatus").textContent = "A marcado · caminhe até B";
-    api.toast("Ponto A marcado! Caminhe até a outra ponta e toque no Ponto B.", 3000);
+    $v("#vcamAbStatus").textContent = "A marcado → vá até B";
+    api.toast("Ponto A marcado! Caminhe até a outra ponta e toque Ponto B.", 3000);
   };
   $v("#vcamMarkB").onclick = () => {
     if (!state.calibPointA || !state.slamLastRawPos) return;
-    const dx = state.slamLastRawPos.x - state.calibPointA.x;
-    const dz = state.slamLastRawPos.z - state.calibPointA.z;
-    const distReal = Math.hypot(dx, dz);
+    const distReal = Math.hypot(state.slamLastRawPos.x - state.calibPointA.x, state.slamLastRawPos.z - state.calibPointA.z);
     if (distReal < 0.15) {
-      api.toast("Distância muito curta — caminhe pelo menos 1 passo até o Ponto B.", 3200);
+      api.toast("Caminhe pelo menos 1 passo até o Ponto B.", 3000);
       return;
     }
     const span = sceneWalkSpan();
@@ -773,10 +854,10 @@ export function createVCam(api) {
     state.calibPointA = null;
     state.slamCalibrated = false;
     $v("#vcamMarkB").disabled = true;
-    $v("#vcamAbStatus").textContent = `Calibrado (${state.slamScale.toFixed(2)}×)`;
+    $v("#vcamAbStatus").textContent = `OK (${state.slamScale.toFixed(2)}×)`;
     saveCalib();
     updateCalibReadout();
-    api.toast(`Espaço calibrado! Seu trajeto equivale a ${span.toFixed(1)}m na cena (${state.slamScale.toFixed(2)}×).`, 3500);
+    api.toast(`Calibrado (${state.slamScale.toFixed(2)}×)!`, 2600);
   };
   $v("#vcamRoomRange").addEventListener("input", (e) => {
     state.slamRoomMeters = Number(e.target.value);
@@ -805,7 +886,7 @@ export function createVCam(api) {
     state.slamKeepInside = e.target.checked;
     saveCalib();
   });
-  $v("#vcamXrBtn").onclick = toggleSlam;
+
   $v("#vcamExitBtn").onclick = close;
   $v("#vcamPrev").onclick = () => {
     if (state.recording) finishTakeRec();
@@ -838,21 +919,22 @@ export function createVCam(api) {
 
   function syncUI() {
     if (!state.active || !api.getPlan()) return;
+    const plan = api.getPlan();
     const loc = api.locateCurrentShot();
-    const shot = api.getPlan().shots[loc.index];
-    $v("#vcamShotLabel").textContent = `S${String(loc.index + 1).padStart(2, "0")} · ${shot.name}`;
-    $v("#vcamTime").textContent = `${loc.local.toFixed(2)}s / ${shot.duration.toFixed(1)}s`;
+    $v("#vcamShotLabel").textContent = `S${String(loc.index + 1).padStart(2, "0")}`;
+    $v("#vcamTime").textContent = `${loc.local.toFixed(1)}s`;
     const mm = Math.round(api.currentPose().mm);
+    $v("#vcamLensBtn").textContent = `${mm}mm`;
+    $v("#vcamSheetLens").textContent = `${mm}mm`;
     for (const b of lensBox.children) b.classList.toggle("on", Number(b.dataset.mm) === mm);
-    $v("#vcamPlayBtn").textContent = api.isPlaying() ? "❚❚ Pausar" : "▶ Rever";
+    $v("#vcamPlayBtn").textContent = api.isPlaying() ? "❚❚" : "▶ Rever";
+    $v("#vcamAspect").value = `${plan.width}x${plan.height}`;
   }
 
-  // ---------- loop por frame chamado pelo studio.js ----------
   function tick(dt) {
     if (!state.active) return false;
     let moved = false;
 
-    // 1. Visual SLAM 6DoF (posição física + orientação) ou Giroscópio 3DoF
     if (state.slamOn && state.slamHasPose && !api.isPlaying()) {
       const free = api.getFree();
       const alpha = 1 - Math.exp(-SMOOTH_LEVELS[state.smoothKey].rate * dt);
@@ -872,7 +954,6 @@ export function createVCam(api) {
       moved = true;
     }
 
-    // 2. Joystick de andar / orbitar + pedestal (também desloca a base quando SLAM 6DoF está ligado!)
     const speed = state.speeds[state.speedIdx] * 1.45 * dt;
     if ((state.joy.x !== 0 || state.joy.y !== 0 || state.pedestal !== 0) && !api.isPlaying()) {
       api.enterFree();
@@ -905,11 +986,9 @@ export function createVCam(api) {
         fwd.y = 0;
         if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
         fwd.normalize();
-        const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+        const right = new THREE.Vector3().crossVectors(fwd, UP).normalize();
         const dy = state.pedestal * speed * 0.7;
-        const delta = fwd
-          .multiplyScalar(-state.joy.y * speed)
-          .add(right.multiplyScalar(state.joy.x * speed));
+        const delta = fwd.multiplyScalar(-state.joy.y * speed).add(right.multiplyScalar(state.joy.x * speed));
         free.pos.add(delta);
         free.tgt.add(delta);
         if (dy !== 0) {
@@ -931,7 +1010,6 @@ export function createVCam(api) {
       moved = true;
     }
 
-    // 3. Gravação de take ao vivo (● REC)
     if (state.recording) {
       const nextTime = api.getTime() + dt;
       const local = nextTime - state.recStart;
@@ -942,7 +1020,7 @@ export function createVCam(api) {
       } else {
         api.seek(nextTime, { toPlan: false });
         if (local - state.recLastSample >= 0.2) pushSample(local);
-        $v("#vcamRecBtn").textContent = `■ Parar (${local.toFixed(1)}s)`;
+        $v("#vcamRecBtn").textContent = `■ ${local.toFixed(1)}s`;
       }
       moved = true;
     }
@@ -954,11 +1032,13 @@ export function createVCam(api) {
   function open() {
     if (!api.getPlan()) return;
     state.active = true;
+    closeSheets();
     document.body.classList.add("vcam-open");
     root.classList.remove("hidden");
     populateTargets();
     api.enterFree();
     calibrateGyroNow();
+    updateSensorButtons();
     syncUI();
     api.markDirty();
   }
@@ -966,6 +1046,7 @@ export function createVCam(api) {
   function close() {
     if (!state.active) return;
     if (state.recording) finishTakeRec();
+    closeSheets();
     stopGyro();
     stopSlam();
     state.active = false;

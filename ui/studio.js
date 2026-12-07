@@ -198,7 +198,10 @@ function updateBadge() {
   const b = $("#camBadge");
   if (S.camMode === "free") {
     const loc = RT.locateShot(S.plan, S.time);
-    b.textContent = `Câmera solta · K grava keyframe em S${pad(loc.index + 1)} ${fmtT(loc.local)}s · Esc descarta`;
+    const mobile = window.matchMedia("(max-width: 960px)").matches;
+    b.textContent = mobile
+      ? `Câmera solta · S${pad(loc.index + 1)} ${fmtT(loc.local)}s`
+      : `Câmera solta · K grava keyframe em S${pad(loc.index + 1)} ${fmtT(loc.local)}s · Esc descarta`;
     b.classList.remove("hidden");
   } else b.classList.add("hidden");
 }
@@ -405,6 +408,14 @@ async function applyLoadedScene(name, mod, saved, { updateUrl = true } = {}) {
   renderInspector();
   updateSaveState();
   updateBadge();
+  // Em celular, abre direto no Modo Câmera limpo (a menos que ?editor=1 esteja na URL)
+  if (!S._autoVcamDone && !new URLSearchParams(location.search).has("editor")) {
+    S._autoVcamDone = true;
+    const isPhone =
+      window.matchMedia("(pointer: coarse)").matches &&
+      Math.min(window.innerWidth, window.innerHeight) <= 520;
+    if (isPhone) vcam.open();
+  }
 }
 
 async function loadProject(name) {
@@ -1463,6 +1474,13 @@ const vcam = createVCam({
   toast,
   markDirty,
   locateCurrentShot: () => RT.locateShot(S.plan, S.time),
+  setAspect: (w, h) => {
+    pushHistory();
+    S.plan.width = w;
+    S.plan.height = h;
+    changed();
+  },
+  triggerExport: () => doExport(),
   toggleReplayShot: () => {
     $("#optLoopShot").checked = true;
     setPlaying(!S.playing);
@@ -1659,13 +1677,13 @@ function rebuildPaths() {
 const MAP = { w: 250, h: 170, pad: 12 };
 // Se houver espaço, reserva a lateral direita para o mini-mapa e o quadro do filme não fica coberto.
 function mapReserve() {
-  if (vcam.isActive() || !$("#optMap").checked) return 0;
+  if (vcam.isActive() || !$("#optMap").checked || view.w < 700 || view.h < 320) return 0;
   const reserve = MAP.w + MAP.pad * 2;
   return view.w - reserve > view.w * 0.58 ? reserve : 0;
 }
 function frameRect() {
   const A = S.plan.width / S.plan.height;
-  const m = vcam.isActive() ? 6 : 22;
+  const m = vcam.isActive() ? 4 : view.w < 700 ? 8 : 22;
   const right = mapReserve();
   const areaW = view.w - right;
   const aw = areaW - m * 2;
@@ -1696,7 +1714,7 @@ function renderMain(pose) {
 }
 
 function renderMap(pose) {
-  if (vcam.isActive() || !$("#optMap").checked) {
+  if (vcam.isActive() || !$("#optMap").checked || view.w < 700 || view.h < 320) {
     view.map = null;
     return;
   }
