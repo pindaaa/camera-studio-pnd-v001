@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Camera Studio</title>
+<link rel="stylesheet" href="./ui/studio.css">
+<script type="importmap">
+{ "imports": { "three": "./vendor/three.module.js" } }
+</script>
+</head>
+<body>
+<header id="topbar">
+  <div class="brand"><span class="dot"></span>Camera Studio</div>
+  <select id="projectSelect" title="Projeto"></select>
+  <span id="sceneTitle" class="muted"></span>
+  <div class="spacer"></div>
+  <select id="aspectSelect" title="Formato do filme">
+    <option value="1920x1080">16:9</option>
+    <option value="1080x1920">9:16</option>
+    <option value="1080x1350">4:5</option>
+    <option value="1080x1080">1:1</option>
+  </select>
+  <button id="vcamBtn" title="Modo Câmera em tela cheia (ideal para celular com giroscópio e joystick)">📱 Câmera</button>
+  <button id="undoBtn" class="icon" title="Desfazer (Ctrl+Z)">↶</button>
+  <button id="redoBtn" class="icon" title="Refazer (Ctrl+Shift+Z)">↷</button>
+  <span id="saveState" class="pill">—</span>
+  <button id="saveBtn" title="Salvar (Ctrl+S)">Salvar</button>
+  <button id="exportBtn" class="primary" title="Renderiza o blockout e gera os arquivos pro Flow">Exportar referência</button>
+  <button id="helpBtn" class="icon" title="Atalhos (?)">?</button>
+</header>
+
+<main id="main">
+  <section id="viewport">
+    <div id="canvasWrap">
+      <canvas id="gl"></canvas>
+      <canvas id="overlay"></canvas>
+      <div id="camBadge" class="hidden"></div>
+      <div id="loading">Carregando maquete…</div>
+    </div>
+    <div id="vpBar">
+      <span class="vp-label">Lente</span>
+      <div id="lensChips"></div>
+      <input type="range" id="lensSlider" min="12" max="135" step="1" value="35">
+      <span id="lensValue">35mm</span>
+      <span class="sep"></span>
+      <label class="chk"><input type="checkbox" id="optThirds" checked>Terços</label>
+      <label class="chk"><input type="checkbox" id="optSafe">Área segura</label>
+      <label class="chk"><input type="checkbox" id="optMap" checked>Mini-mapa</label>
+      <span class="sep"></span>
+      <select id="aimSelect" title="Aponta a câmera para um alvo da cena"></select>
+      <div class="spacer"></div>
+      <button id="recordBtn" class="rec" title="Grava a câmera atual como keyframe no tempo atual (K)">● Gravar keyframe <kbd>K</kbd></button>
+    </div>
+  </section>
+  <aside id="inspector"></aside>
+</main>
+
+<footer id="timeline">
+  <div id="transport">
+    <button id="prevBtn" class="icon" title="Plano anterior (Home)">⏮</button>
+    <button id="playBtn" class="icon play" title="Play / pausa (Espaço)">▶</button>
+    <button id="nextBtn" class="icon" title="Próximo plano (End)">⏭</button>
+    <span id="timeDisplay">00.00 / 00.00</span>
+    <label class="chk"><input type="checkbox" id="optLoop" checked>Loop</label>
+    <label class="chk"><input type="checkbox" id="optLoopShot">Só o plano atual</label>
+    <div class="spacer"></div>
+    <span class="muted small">Zoom</span>
+    <button id="zoomOut" class="icon" title="Diminuir zoom da timeline">−</button>
+    <button id="zoomIn" class="icon" title="Aumentar zoom da timeline">+</button>
+  </div>
+  <div id="tlBody">
+    <div id="tlLabels"></div>
+    <div id="tlScroll"><div id="tlTracks"></div></div>
+  </div>
+</footer>
+
+<div id="modal" class="backdrop hidden">
+  <div class="sheet">
+    <div class="sheet-h"><b id="modalTitle">Exportando referência</b><button id="modalClose" class="icon">✕</button></div>
+    <pre id="modalLog"></pre>
+    <div id="modalResult"></div>
+  </div>
+</div>
+
+<div id="help" class="backdrop hidden">
+  <div class="sheet">
+    <div class="sheet-h"><b>Como usar</b><button id="helpClose" class="icon">✕</button></div>
+    <div class="help-cols">
+      <div>
+        <h4>Câmera no visor</h4>
+        <ul>
+          <li><b>Arrastar</b> orbita em volta do ponto de mira</li>
+          <li><b>Shift + arrastar</b> gira a câmera no lugar (tripé)</li>
+          <li><b>Botão direito / do meio</b> desloca (pan)</li>
+          <li><b>Roda</b> aproxima / afasta · <b>Alt + roda</b> troca a lente</li>
+          <li><b>W A S D</b> anda · <b>Q / E</b> desce / sobe · <b>Shift</b> mais rápido</li>
+          <li><b>Duplo clique</b> mira no objeto clicado</li>
+          <li><b>[ ]</b> lente anterior / próxima</li>
+        </ul>
+      </div>
+      <div>
+        <h4>Animação</h4>
+        <ul>
+          <li><b>K</b> grava a câmera atual como keyframe</li>
+          <li><b>Esc</b> descarta a câmera solta e volta pro plano</li>
+          <li><b>Espaço</b> play / pausa · <b>← →</b> 1 frame · <b>Shift + ← →</b> 1 s</li>
+          <li><b>Home / End</b> plano anterior / próximo</li>
+          <li><b>Delete</b> apaga o keyframe ou ação selecionada</li>
+          <li><b>Ctrl+S</b> salvar · <b>Ctrl+Z</b> desfazer · <b>Ctrl+Shift+Z</b> refazer</li>
+          <li>Arraste keyframes e ações na timeline; arraste a borda direita do plano para mudar a duração</li>
+        </ul>
+      </div>
+    </div>
+    <p class="muted">Curvas: <b>Para suave</b> desacelera até parar no keyframe · <b>Passa contínuo</b> atravessa sem parar (bom pra arcos e órbitas) · <b>Velocidade constante</b> movimento linear · <b>Segura</b> fica parado até o próximo keyframe.</p>
+  </div>
+</div>
+
+<div id="toast" class="hidden"></div>
+<input id="filePlanInput" type="file" accept=".json,application/json" class="hidden">
+<input id="fileSceneInput" type="file" accept=".js,.mjs,text/javascript" class="hidden">
+<script type="module" src="./ui/studio.js"></script>
+</body>
+</html>
