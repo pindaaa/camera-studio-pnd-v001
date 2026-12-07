@@ -111,7 +111,8 @@ export function createVCam(api) {
         <select id="vcamAim" title="Mirar em"></select>
         <button id="vcamGyroBtn" title="Usa o giroscópio do celular para girar a câmera">Giroscópio</button>
         <button id="vcamXrBtn" title="Caminhar fisicamente na cena usando a câmera traseira (Visual SLAM 6DoF, direto no Safari/Chrome)">🚶 Caminhar</button>
-        <button id="vcamScaleBtn" class="hidden" title="Multiplicador de distância dos seus passos na maquete">Passo: 1.5×</button>
+        <button id="vcamFloorBtn" class="hidden" title="Altura fixa no chão (evita flutuar) ou altura livre 1:1">Chão: 1.55m</button>
+        <button id="vcamCalibBtn" class="hidden" title="Calibrar proporção da sua sala e altura dos olhos">📐 Calibrar</button>
         <button id="vcamZeroBtn" class="hidden" title="Recalibra posição e frente da câmera">Zerar</button>
         <button id="vcamExitBtn" class="danger">✕ Sair</button>
       </div>
@@ -145,6 +146,34 @@ export function createVCam(api) {
       <button id="vcamPlayBtn" title="Rever o plano atual">▶ Rever</button>
       <button id="vcamKeyBtn" title="Grava um keyframe na posição atual">+ Keyframe</button>
       <button id="vcamRecBtn" class="vcam-rec" title="Grava seu movimento ao vivo durante o plano">● REC take</button>
+    </div>
+
+    <div id="vcamCalib" class="hidden">
+      <h4><span>📐 Calibrar espaço de caminhada</span><button id="vcamCalibClose" class="icon">✕</button></h4>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>1. Medir caminhando (mais preciso)</b><span id="vcamAbStatus" class="vcam-mono">—</span></div>
+        <div class="vcam-cinfo">Fique numa ponta do seu espaço real, marque <b>A</b>, caminhe até a outra ponta e marque <b>B</b>. A proporção da cena 3D ajusta sozinha.</div>
+        <div class="vcam-cbtns">
+          <button id="vcamMarkA">1. Marcar Ponto A</button>
+          <button id="vcamMarkB" class="primary" disabled>2. Cheguei no Ponto B</button>
+        </div>
+      </div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>2. Ou informe o tamanho do seu espaço</b><span id="vcamRoomRead" class="vcam-mono">3.0m → 2.0×</span></div>
+        <div class="vcam-crow">
+          <span>Sua sala</span>
+          <input id="vcamRoomRange" type="range" min="1.0" max="8.0" step="0.2" value="3.0">
+          <span id="vcamSceneSpan" class="vcam-mono">cena 5.6m</span>
+        </div>
+        <div class="vcam-crow">
+          <span>Altura chão</span>
+          <input id="vcamEyeRange" type="range" min="0.8" max="2.0" step="0.05" value="1.55">
+          <span id="vcamEyeRead" class="vcam-mono">1.55m</span>
+        </div>
+        <label class="chk"><input type="checkbox" id="vcamKeepInside" checked>Manter dentro das paredes da sala</label>
+      </div>
     </div>
   `;
   document.body.appendChild(root);
@@ -185,9 +214,56 @@ export function createVCam(api) {
     slamSmoothPos: new THREE.Vector3(),
     slamSmoothDir: new THREE.Vector3(0, 0, -1),
     slamHasPose: false,
-    slamScales: [1.0, 1.5, 2.5, 4.0],
-    slamScaleIdx: 1
+    slamLastRawPos: null,
+    slamScale: 1.8,
+    slamRoomMeters: 3.0,
+    slamHeightMode: "floor", // "floor" (1.55m) | "low" (1.15m) | "free" (1:1 vertical)
+    slamFloorY: 1.55,
+    slamKeepInside: true,
+    calibPointA: null
   };
+
+  const CALIB_KEY = "camera-studio:vcam-calib";
+  function loadSavedCalib() {
+    try {
+      const c = JSON.parse(localStorage.getItem(CALIB_KEY) || "null");
+      if (!c) return;
+      if (typeof c.scale === "number" && c.scale >= 0.3 && c.scale <= 12) state.slamScale = c.scale;
+      if (typeof c.roomMeters === "number" && c.roomMeters >= 1 && c.roomMeters <= 12) state.slamRoomMeters = c.roomMeters;
+      if (typeof c.floorY === "number" && c.floorY >= 0.5 && c.floorY <= 2.2) state.slamFloorY = c.floorY;
+      if (typeof c.keepInside === "boolean") state.slamKeepInside = c.keepInside;
+    } catch (_) {}
+  }
+  function saveCalib() {
+    try {
+      localStorage.setItem(
+        CALIB_KEY,
+        JSON.stringify({
+          scale: Math.round(state.slamScale * 100) / 100,
+          roomMeters: state.slamRoomMeters,
+          floorY: Math.round(state.slamFloorY * 100) / 100,
+          keepInside: state.slamKeepInside
+        })
+      );
+    } catch (_) {}
+  }
+  loadSavedCalib();
+
+  function sceneWalkSpan() {
+    const b = (api.getSceneInfo() && api.getSceneInfo().bounds) || { minX: -3, maxX: 3, minZ: -2, maxZ: 3 };
+    const sx = Math.max(1.5, b.maxX - b.minX - 0.9);
+    const sz = Math.max(1.5, b.maxZ - b.minZ - 0.9);
+    return Math.round(((sx + sz) / 2) * 10) / 10;
+  }
+
+  function clampInsideBounds(v) {
+    if (!state.slamKeepInside) return;
+    const b = api.getSceneInfo() && api.getSceneInfo().bounds;
+    if (!b) return;
+    const margin = 0.42;
+    if (b.maxX - b.minX > margin * 2.5) v.x = clamp(v.x, b.minX + margin, b.maxX - margin);
+    if (b.maxZ - b.minZ > margin * 2.5) v.z = clamp(v.z, b.minZ + margin, b.maxZ - margin);
+  }
 
   // ---------- controles de lente e mira ----------
   const lensBox = $v("#vcamLenses");
@@ -291,12 +367,44 @@ export function createVCam(api) {
 
   function updateSensorButtons() {
     $v("#vcamZeroBtn").classList.toggle("hidden", !state.gyroOn && !state.slamOn);
-    $v("#vcamScaleBtn").classList.toggle("hidden", !state.slamOn);
+    $v("#vcamCalibBtn").classList.toggle("hidden", !state.slamOn);
+    $v("#vcamFloorBtn").classList.toggle("hidden", !state.slamOn);
+    updateFloorBtnLabel();
+    updateCalibReadout();
+  }
+
+  function defaultEyeHeight() {
+    const info = api.getSceneInfo() || {};
+    return typeof info.eyeHeight === "number" ? info.eyeHeight : 1.55;
+  }
+
+  function updateFloorBtnLabel() {
+    const b = $v("#vcamFloorBtn");
+    if (!b) return;
+    if (state.slamHeightMode === "free") b.textContent = "Altura: livre";
+    else b.textContent = `Chão: ${state.slamFloorY.toFixed(2)}m`;
+  }
+
+  function updateCalibReadout() {
+    const span = sceneWalkSpan();
+    $v("#vcamCalibBtn").textContent = `📐 ${state.slamScale.toFixed(1)}×`;
+    $v("#vcamRoomRange").value = clamp(state.slamRoomMeters, 1, 8);
+    $v("#vcamRoomRead").textContent = `${state.slamRoomMeters.toFixed(1)}m → ${state.slamScale.toFixed(2)}×`;
+    $v("#vcamSceneSpan").textContent = `cena ${span.toFixed(1)}m`;
+    $v("#vcamEyeRange").value = clamp(state.slamFloorY, 0.8, 2.0);
+    $v("#vcamEyeRead").textContent = `${state.slamFloorY.toFixed(2)}m`;
+    $v("#vcamKeepInside").checked = state.slamKeepInside;
   }
 
   // ---------- Visual SLAM 6DoF (8th Wall — caminhar fisicamente no Safari/Chrome do iPhone!) ----------
   function calibrateSlamFromPose(rawPos, rawRot) {
     const free = api.getFree();
+    // Ao calibrar, mantém a câmera plantada na altura natural do chão (sem flutuar)
+    if (state.slamHeightMode !== "free") {
+      const dy = state.slamFloorY - free.pos.y;
+      free.pos.y = state.slamFloorY;
+      free.tgt.y += dy;
+    }
     const cur = camToYawPitch(free.pos, free.tgt);
     state.focusDist = cur.dist;
     state.slamBaseCamPos.copy(free.pos);
@@ -357,6 +465,15 @@ export function createVCam(api) {
     try {
       stopGyro();
       api.enterFree();
+      // Coloca imediatamente o operador em pé no chão (altura natural dos olhos/peito)
+      state.slamHeightMode = "floor";
+      if (!(state.slamFloorY >= 0.8 && state.slamFloorY <= 2.0)) state.slamFloorY = defaultEyeHeight();
+      const free = api.getFree();
+      const dyInit = state.slamFloorY - free.pos.y;
+      free.pos.y = state.slamFloorY;
+      free.tgt.y += dyInit;
+      clampInsideBounds(free.pos);
+      api.markDirty();
       const XR8 = await loadXR8();
       XR8.clearCameraPipelineModules();
       XR8.XrController.configure({ disableWorldTracking: false, scale: "responsive" });
@@ -385,15 +502,22 @@ export function createVCam(api) {
             const p = reality.position;
             const r = reality.rotation;
             if (!Number.isFinite(p.x) || !Number.isFinite(r.w)) return;
+            state.slamLastRawPos = { x: p.x, y: p.y, z: p.z };
             if (!state.slamCalibrated) {
               calibrateSlamFromPose(p, r);
-              api.toast("Caminhar 6DoF ativo! Ande devagar pela sala.", 2800);
+              api.toast(`No chão (${state.slamFloorY.toFixed(2)}m · ${state.slamScale.toFixed(1)}×) · caminhe devagar!`, 2800);
             }
-            const sc = state.slamScales[state.slamScaleIdx];
-            tmpDelta.set(p.x - state.slamOriginPos.x, p.y - state.slamOriginPos.y, p.z - state.slamOriginPos.z);
+            const sc = state.slamScale;
+            // Deslocamento horizontal no plano do chão (multiplicado pela proporção calibrada)
+            tmpDelta.set(p.x - state.slamOriginPos.x, 0, p.z - state.slamOriginPos.z);
             tmpDelta.applyQuaternion(state.slamAlignQuat).multiplyScalar(sc);
-            state.slamTargetPos.copy(state.slamBaseCamPos).add(tmpDelta);
-            state.slamTargetPos.y = Math.max(0.12, state.slamTargetPos.y);
+            // Altura Y: travada no chão por padrão (zero flutuação); no modo "livre" usa 1:1 real (sem multiplicar por sc)
+            const targetY =
+              state.slamHeightMode === "free"
+                ? clamp(state.slamBaseCamPos.y + (p.y - state.slamOriginPos.y), 0.35, 2.45)
+                : state.slamFloorY;
+            state.slamTargetPos.set(state.slamBaseCamPos.x + tmpDelta.x, targetY, state.slamBaseCamPos.z + tmpDelta.z);
+            clampInsideBounds(state.slamTargetPos);
 
             tmpQ.set(r.x, r.y, r.z, r.w);
             tmpQ.premultiply(state.slamAlignQuat);
@@ -430,6 +554,9 @@ export function createVCam(api) {
     state.slamOn = false;
     state.slamCalibrated = false;
     state.slamHasPose = false;
+    state.slamLastRawPos = null;
+    state.calibPointA = null;
+    $v("#vcamCalib").classList.add("hidden");
     try {
       if (window.XR8) {
         window.XR8.stop();
@@ -589,12 +716,95 @@ export function createVCam(api) {
       api.toast("Frente recalibrada");
     }
   };
-  $v("#vcamScaleBtn").onclick = () => {
-    state.slamScaleIdx = (state.slamScaleIdx + 1) % state.slamScales.length;
-    const sc = state.slamScales[state.slamScaleIdx];
-    $v("#vcamScaleBtn").textContent = `Passo: ${sc}×`;
-    if (state.slamOn) state.slamCalibrated = false;
+  $v("#vcamFloorBtn").onclick = () => {
+    const eye = defaultEyeHeight();
+    if (state.slamHeightMode === "floor") {
+      state.slamHeightMode = "low";
+      state.slamFloorY = 1.15;
+    } else if (state.slamHeightMode === "low") {
+      state.slamHeightMode = "free";
+    } else {
+      state.slamHeightMode = "floor";
+      state.slamFloorY = eye;
+    }
+    updateFloorBtnLabel();
+    if (state.slamOn) {
+      if (state.slamHeightMode !== "free") {
+        state.slamBaseCamPos.y = state.slamFloorY;
+        state.slamTargetPos.y = state.slamFloorY;
+      } else {
+        state.slamCalibrated = false;
+      }
+      api.markDirty();
+    }
+    api.toast(
+      state.slamHeightMode === "free"
+        ? "Altura livre (1:1 real · agachar/levantar acompanha)"
+        : `Altura travada no chão (${state.slamFloorY.toFixed(2)}m)`
+    );
   };
+  $v("#vcamCalibBtn").onclick = () => {
+    updateCalibReadout();
+    $v("#vcamCalib").classList.toggle("hidden");
+  };
+  $v("#vcamCalibClose").onclick = () => $v("#vcamCalib").classList.add("hidden");
+  $v("#vcamMarkA").onclick = () => {
+    if (!state.slamLastRawPos) {
+      api.toast("Mova o celular um pouco primeiro para o rastreamento travar.", 3000);
+      return;
+    }
+    state.calibPointA = { ...state.slamLastRawPos };
+    $v("#vcamMarkB").disabled = false;
+    $v("#vcamAbStatus").textContent = "A marcado · caminhe até B";
+    api.toast("Ponto A marcado! Caminhe até a outra ponta e toque no Ponto B.", 3000);
+  };
+  $v("#vcamMarkB").onclick = () => {
+    if (!state.calibPointA || !state.slamLastRawPos) return;
+    const dx = state.slamLastRawPos.x - state.calibPointA.x;
+    const dz = state.slamLastRawPos.z - state.calibPointA.z;
+    const distReal = Math.hypot(dx, dz);
+    if (distReal < 0.15) {
+      api.toast("Distância muito curta — caminhe pelo menos 1 passo até o Ponto B.", 3200);
+      return;
+    }
+    const span = sceneWalkSpan();
+    state.slamScale = clamp(span / distReal, 0.4, 8.0);
+    state.slamRoomMeters = Math.round(distReal * 10) / 10;
+    state.calibPointA = null;
+    state.slamCalibrated = false;
+    $v("#vcamMarkB").disabled = true;
+    $v("#vcamAbStatus").textContent = `Calibrado (${state.slamScale.toFixed(2)}×)`;
+    saveCalib();
+    updateCalibReadout();
+    api.toast(`Espaço calibrado! Seu trajeto equivale a ${span.toFixed(1)}m na cena (${state.slamScale.toFixed(2)}×).`, 3500);
+  };
+  $v("#vcamRoomRange").addEventListener("input", (e) => {
+    state.slamRoomMeters = Number(e.target.value);
+    state.slamScale = clamp(sceneWalkSpan() / Math.max(0.5, state.slamRoomMeters), 0.4, 8.0);
+    state.slamCalibrated = false;
+    saveCalib();
+    updateCalibReadout();
+  });
+  $v("#vcamEyeRange").addEventListener("input", (e) => {
+    state.slamFloorY = Number(e.target.value);
+    state.slamHeightMode = "floor";
+    if (state.slamOn) {
+      state.slamBaseCamPos.y = state.slamFloorY;
+      state.slamTargetPos.y = state.slamFloorY;
+      const free = api.getFree();
+      const dy = state.slamFloorY - free.pos.y;
+      free.pos.y = state.slamFloorY;
+      free.tgt.y += dy;
+      api.markDirty();
+    }
+    saveCalib();
+    updateFloorBtnLabel();
+    updateCalibReadout();
+  });
+  $v("#vcamKeepInside").addEventListener("change", (e) => {
+    state.slamKeepInside = e.target.checked;
+    saveCalib();
+  });
   $v("#vcamXrBtn").onclick = toggleSlam;
   $v("#vcamExitBtn").onclick = close;
   $v("#vcamPrev").onclick = () => {
@@ -676,10 +886,19 @@ export function createVCam(api) {
         const prevPos = free.pos.clone();
         free.pos.copy(free.tgt).add(off);
         if (state.pedestal !== 0) {
-          free.pos.y += state.pedestal * speed * 0.7;
-          free.tgt.y += state.pedestal * speed * 0.7;
+          const dy = state.pedestal * speed * 0.7;
+          free.pos.y = clamp(free.pos.y + dy, 0.35, 2.45);
+          free.tgt.y += dy;
+          if (state.slamOn) {
+            state.slamFloorY = free.pos.y;
+            state.slamBaseCamPos.y = free.pos.y;
+            updateFloorBtnLabel();
+          }
         }
-        if (state.slamOn) state.slamBaseCamPos.add(free.pos.clone().sub(prevPos));
+        if (state.slamOn) {
+          state.slamBaseCamPos.x += free.pos.x - prevPos.x;
+          state.slamBaseCamPos.z += free.pos.z - prevPos.z;
+        }
         calibrateGyroNow();
       } else {
         const fwd = free.tgt.clone().sub(free.pos);
@@ -687,13 +906,27 @@ export function createVCam(api) {
         if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
         fwd.normalize();
         const right = new THREE.Vector3().crossVectors(fwd, new THREE.Vector3(0, 1, 0)).normalize();
+        const dy = state.pedestal * speed * 0.7;
         const delta = fwd
           .multiplyScalar(-state.joy.y * speed)
-          .add(right.multiplyScalar(state.joy.x * speed))
-          .add(new THREE.Vector3(0, state.pedestal * speed * 0.7, 0));
+          .add(right.multiplyScalar(state.joy.x * speed));
         free.pos.add(delta);
         free.tgt.add(delta);
-        if (state.slamOn) state.slamBaseCamPos.add(delta);
+        if (dy !== 0) {
+          const nextY = clamp(free.pos.y + dy, 0.35, 2.45);
+          const actualDy = nextY - free.pos.y;
+          free.pos.y = nextY;
+          free.tgt.y += actualDy;
+          if (state.slamOn) {
+            state.slamFloorY = nextY;
+            state.slamBaseCamPos.y = nextY;
+            updateFloorBtnLabel();
+          }
+        }
+        if (state.slamOn) {
+          state.slamBaseCamPos.x += delta.x;
+          state.slamBaseCamPos.z += delta.z;
+        }
       }
       moved = true;
     }
