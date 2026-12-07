@@ -4,6 +4,7 @@
 // e barra de gravação (+ Key / ● REC / ▶ Rever).
 
 import * as THREE from "three";
+import * as RT from "../runtime/plan-runtime.js";
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
@@ -113,6 +114,7 @@ export function createVCam(api) {
 
       <div class="vcam-group vcam-actions">
         <button id="vcamLensBtn" class="vcam-lens-btn" title="Toque para trocar a lente">24mm</button>
+        <button id="vcamTplBtn" title="Templates prontos de movimento e enquadramento">🎬</button>
         <button id="vcamSettingsBtn" title="Mira, calibração de sala, altura e exportação">⚙</button>
         <button id="vcamExitBtn" title="Voltar para a timeline">Timeline</button>
       </div>
@@ -147,6 +149,35 @@ export function createVCam(api) {
       <button id="vcamPlayBtn" class="vcam-pill-btn" title="Rever plano atual">▶ Rever</button>
       <button id="vcamKeyBtn" class="vcam-pill-btn" title="Gravar posição atual como keyframe">+ Key</button>
       <button id="vcamRecBtn" class="vcam-rec" title="Gravar movimento ao vivo">● REC</button>
+    </div>
+
+    <!-- Folha de templates de câmera (Objeto + Enquadramento + Movimento) -->
+    <div id="vcamTplSheet" class="vcam-sheet hidden">
+      <div class="vcam-sheet-h"><b>🎬 Templates de câmera</b><button id="vcamTplClose" class="icon">✕</button></div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>1. Objeto principal</b></div>
+        <div id="vcamTplTargets" class="vcam-cbtns"></div>
+      </div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>2. Enquadramento</b></div>
+        <div id="vcamTplFramings" class="vcam-cbtns"></div>
+      </div>
+
+      <div class="vcam-cbox">
+        <div class="vcam-crow"><b>3. Movimento</b></div>
+        <select id="vcamTplMove"></select>
+        <div id="vcamTplBWrap" class="vcam-crow hidden">
+          <span>2º objeto</span>
+          <select id="vcamTplTargetB"></select>
+        </div>
+      </div>
+
+      <div class="vcam-cbtns">
+        <button id="vcamTplApply" class="primary">Aplicar + ▶</button>
+        <button id="vcamTplNew">+ Novo plano</button>
+      </div>
     </div>
 
     <!-- Folha de ajustes (mira, lentes, velocidade, estabilizador, exportar) -->
@@ -263,7 +294,10 @@ export function createVCam(api) {
     slamHeightMode: "floor",
     slamFloorY: 1.55,
     slamKeepInside: true,
-    calibPointA: null
+    calibPointA: null,
+    tplTarget: null,
+    tplFraming: "medium",
+    tplMove: "orbit-left"
   };
 
   const CALIB_KEY = "camera-studio:vcam-calib";
@@ -330,13 +364,9 @@ export function createVCam(api) {
   };
 
   function populateTargets() {
-    const info = api.getSceneInfo() || {};
+    const list = (api.getFocusTargets ? api.getFocusTargets() : []).filter((t) => t.id !== "__current__");
     const box = $v("#vcamAimChips");
     box.innerHTML = "";
-    const list = [
-      ...Object.entries(info.lookTargets || {}).map(([id, lt]) => ({ id, label: lt.label || id })),
-      { id: "__center__", label: "Centro" }
-    ];
     for (const item of list) {
       const b = document.createElement("button");
       b.textContent = item.label;
@@ -348,11 +378,63 @@ export function createVCam(api) {
       };
       box.appendChild(b);
     }
+    populateTemplates(list);
+  }
+
+  function populateTemplates(list) {
+    const allTargets = api.getFocusTargets ? api.getFocusTargets() : list;
+    if (!state.tplTarget || !allTargets.some((t) => t.id === state.tplTarget)) {
+      state.tplTarget = (allTargets[0] && allTargets[0].id) || "__center__";
+    }
+    const tBox = $v("#vcamTplTargets");
+    tBox.innerHTML = "";
+    for (const item of allTargets) {
+      const b = document.createElement("button");
+      b.textContent = item.label.replace(" da câmera", "");
+      b.classList.toggle("on", item.id === state.tplTarget);
+      b.onclick = () => {
+        state.tplTarget = item.id;
+        for (const c of tBox.children) c.classList.toggle("on", c === b);
+      };
+      tBox.appendChild(b);
+    }
+    const fBox = $v("#vcamTplFramings");
+    fBox.innerHTML = "";
+    for (const fr of RT.CAMERA_FRAMINGS) {
+      const b = document.createElement("button");
+      b.textContent = fr.short;
+      b.classList.toggle("on", fr.id === state.tplFraming);
+      b.onclick = () => {
+        state.tplFraming = fr.id;
+        for (const c of fBox.children) c.classList.toggle("on", c === b);
+      };
+      fBox.appendChild(b);
+    }
+    const mSel = $v("#vcamTplMove");
+    const cats = [...new Set(RT.CAMERA_MOVES.map((m) => m.cat))];
+    mSel.innerHTML = cats
+      .map(
+        (cat) =>
+          `<optgroup label="${cat}">${RT.CAMERA_MOVES.filter((m) => m.cat === cat)
+            .map((m) => `<option value="${m.id}" ${state.tplMove === m.id ? "selected" : ""}>${m.label}</option>`)
+            .join("")}</optgroup>`
+      )
+      .join("");
+    const bSel = $v("#vcamTplTargetB");
+    const defB = (allTargets.find((x) => x.id === "phone") || allTargets[1] || allTargets[0] || {}).id;
+    bSel.innerHTML = allTargets.map((t) => `<option value="${t.id}" ${t.id === defB ? "selected" : ""}>${t.label}</option>`).join("");
+    updateTplBVisibility();
+  }
+
+  function updateTplBVisibility() {
+    const mv = RT.CAMERA_MOVES.find((m) => m.id === state.tplMove);
+    $v("#vcamTplBWrap").classList.toggle("hidden", !(mv && mv.needsSecondTarget));
   }
 
   function closeSheets() {
     $v("#vcamSheet").classList.add("hidden");
     $v("#vcamCalib").classList.add("hidden");
+    $v("#vcamTplSheet").classList.add("hidden");
   }
 
   // ---------- giroscópio ----------
@@ -784,6 +866,38 @@ export function createVCam(api) {
     }
     api.toast(state.slamHeightMode === "free" ? "Altura livre (1:1 real)" : `Chão travado em ${state.slamFloorY.toFixed(2)}m`);
   };
+
+  $v("#vcamTplBtn").onclick = () => {
+    const sh = $v("#vcamTplSheet");
+    const opening = sh.classList.contains("hidden");
+    closeSheets();
+    if (opening) {
+      populateTargets();
+      sh.classList.remove("hidden");
+    }
+  };
+  $v("#vcamTplClose").onclick = closeSheets;
+  $v("#vcamTplMove").addEventListener("change", (e) => {
+    state.tplMove = e.target.value;
+    updateTplBVisibility();
+  });
+  const runMobileTemplate = (asNewShot) => {
+    if (state.recording) finishTakeRec();
+    stopGyro();
+    if (state.slamOn) stopSlam();
+    api.applyTemplate({
+      targetId: state.tplTarget,
+      targetBId: $v("#vcamTplTargetB").value,
+      framing: state.tplFraming,
+      move: state.tplMove,
+      asNewShot,
+      autoPlay: true
+    });
+    closeSheets();
+    syncUI();
+  };
+  $v("#vcamTplApply").onclick = () => runMobileTemplate(false);
+  $v("#vcamTplNew").onclick = () => runMobileTemplate(true);
 
   $v("#vcamSettingsBtn").onclick = () => {
     const sh = $v("#vcamSheet");

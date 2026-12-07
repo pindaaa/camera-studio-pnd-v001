@@ -443,3 +443,209 @@ export function buildPlanMarkdown(plan, info = {}, outputs = [], { name = "proje
   }
   return lines.join("\n") + "\n";
 }
+
+// ---------- Templates de enquadramento e movimento de câmera ----------
+export const CAMERA_FRAMINGS = [
+  { id: "wide", label: "Plano aberto (24mm)", short: "Aberto 24mm", mm: 24, dist: 3.0, yOff: 0.24 },
+  { id: "medium", label: "Plano médio (35mm)", short: "Médio 35mm", mm: 35, dist: 1.75, yOff: 0.08 },
+  { id: "close", label: "Close / Detalhe (50mm)", short: "Close 50mm", mm: 50, dist: 0.92, yOff: 0.04 },
+  { id: "macro", label: "Super close (85mm)", short: "Super 85mm", mm: 85, dist: 0.72, yOff: 0.02 }
+];
+
+export const CAMERA_MOVES = [
+  { id: "dolly-in", label: "Dolly-in (aproxima)", cat: "Clássicos" },
+  { id: "dolly-out", label: "Dolly-out (afasta / revela)", cat: "Clássicos" },
+  { id: "static", label: "Tripé parado (micro-respiro)", cat: "Clássicos" },
+  { id: "orbit-left", label: "Órbita 90° (Dir → Esq)", cat: "Órbitas" },
+  { id: "orbit-right", label: "Órbita 90° (Esq → Dir)", cat: "Órbitas" },
+  { id: "orbit-180", label: "Órbita 180° (meia-volta)", cat: "Órbitas" },
+  { id: "track-lr", label: "Travelling lateral (Esq → Dir)", cat: "Lateral" },
+  { id: "track-rl", label: "Travelling lateral (Dir → Esq)", cat: "Lateral" },
+  { id: "crane-up", label: "Grua subindo (reveal)", cat: "Altura / Ângulo" },
+  { id: "crane-down", label: "Grua descendo (pouso)", cat: "Altura / Ângulo" },
+  { id: "top-down", label: "Top-down (de cima / produto)", cat: "Altura / Ângulo" },
+  { id: "low-hero", label: "Contra-plongée (hero baixo)", cat: "Altura / Ângulo" },
+  { id: "dolly-zoom", label: "Dolly Zoom (efeito Vertigo)", cat: "Especiais" },
+  { id: "round-trip", label: "Vai e volta (Objeto A → B → A)", cat: "Especiais", needsSecondTarget: true }
+];
+
+const r3n = (x) => Math.round(x * 1000) / 1000;
+const r3v = (v) => [r3n(v[0]), r3n(v[1]), r3n(v[2])];
+
+function fitInsideBounds(pos, tgt, bounds) {
+  let [x, y, z] = pos;
+  const maxY = (bounds && bounds.maxY ? bounds.maxY : 2.85) - 0.18;
+  y = clamp(y, 0.25, maxY);
+  if (!bounds) return [x, y, z];
+  const m = 0.38;
+  const minX = bounds.minX + m;
+  const maxX = bounds.maxX - m;
+  const minZ = bounds.minZ + m;
+  const maxZ = bounds.maxZ - m;
+  if (minX >= maxX || minZ >= maxZ) return [x, y, z];
+  // Encolhe radialmente na direção do alvo para manter o ângulo exato sem atravessar paredes
+  const dx = x - tgt[0];
+  const dz = z - tgt[2];
+  let scale = 1;
+  if (dx > 1e-5 && x > maxX) scale = Math.min(scale, (maxX - tgt[0]) / dx);
+  if (dx < -1e-5 && x < minX) scale = Math.min(scale, (minX - tgt[0]) / dx);
+  if (dz > 1e-5 && z > maxZ) scale = Math.min(scale, (maxZ - tgt[2]) / dz);
+  if (dz < -1e-5 && z < minZ) scale = Math.min(scale, (minZ - tgt[2]) / dz);
+  scale = clamp(scale, 0.18, 1);
+  return [
+    clamp(tgt[0] + dx * scale, minX, maxX),
+    y,
+    clamp(tgt[2] + dz * scale, minZ, maxZ)
+  ];
+}
+
+// Gera keyframes limpos de câmera para qualquer combinação de objeto + enquadramento + movimento.
+export function buildShotTemplate({
+  target,
+  targetB = null,
+  framing = "medium",
+  move = "dolly-in",
+  duration = 3.0,
+  bounds = null,
+  baseAzimuth = 0
+}) {
+  const fr = CAMERA_FRAMINGS.find((f) => f.id === framing) || CAMERA_FRAMINGS[1];
+  const D = Math.max(0.5, Number(duration) || 3.0);
+  const tgt = [Number(target[0]) || 0, Number(target[1]) || 1.1, Number(target[2]) || 0];
+  const dist = fr.dist;
+  const mm = fr.mm;
+  const y0 = tgt[1] + fr.yOff;
+
+  const atPolar = (azRad, r, y) =>
+    fitInsideBounds([tgt[0] + Math.sin(azRad) * r, y, tgt[2] + Math.cos(azRad) * r], tgt, bounds);
+
+  const mk = (t, pos, lookAt, lens, curve = "stop") => ({
+    t: r3n(clamp(t, 0, D)),
+    pos: r3v(pos),
+    tgt: r3v(lookAt),
+    mm: Math.round(lens * 10) / 10,
+    curve
+  });
+
+  if (move === "static") {
+    return [
+      mk(0, atPolar(baseAzimuth - 0.015, dist, y0), tgt, mm, "stop"),
+      mk(D, atPolar(baseAzimuth + 0.015, dist * 0.985, y0), tgt, mm, "stop")
+    ];
+  }
+
+  if (move === "dolly-in") {
+    return [
+      mk(0, atPolar(baseAzimuth, dist * 1.28, y0 + 0.06), tgt, mm, "stop"),
+      mk(D, atPolar(baseAzimuth, dist * 0.78, y0 - 0.02), tgt, mm, "stop")
+    ];
+  }
+
+  if (move === "dolly-out") {
+    return [
+      mk(0, atPolar(baseAzimuth, dist * 0.78, y0 - 0.02), tgt, mm, "stop"),
+      mk(D, atPolar(baseAzimuth, dist * 1.32, y0 + 0.08), tgt, mm, "stop")
+    ];
+  }
+
+  if (move === "orbit-left" || move === "orbit-right" || move === "orbit-180") {
+    const spanDeg = move === "orbit-180" ? 165 : 95;
+    const dir = move === "orbit-right" ? 1 : -1;
+    const steps = move === "orbit-180" ? 4 : 3;
+    const a0 = baseAzimuth - (dir * (spanDeg * Math.PI)) / 360;
+    const a1 = baseAzimuth + (dir * (spanDeg * Math.PI)) / 360;
+    const keys = [];
+    for (let i = 0; i <= steps; i++) {
+      const u = i / steps;
+      const a = a0 + (a1 - a0) * u;
+      keys.push(mk(D * u, atPolar(a, dist, y0 + 0.04 * (u - 0.5)), tgt, mm, i === 0 || i === steps ? "stop" : "pass"));
+    }
+    return keys;
+  }
+
+  if (move === "track-lr" || move === "track-rl") {
+    const dir = move === "track-lr" ? 1 : -1;
+    const fwdX = Math.sin(baseAzimuth);
+    const fwdZ = Math.cos(baseAzimuth);
+    const rightX = Math.cos(baseAzimuth);
+    const rightZ = -Math.sin(baseAzimuth);
+    const shift = dist * 0.46 * dir;
+    const p0 = fitInsideBounds([tgt[0] + fwdX * dist - rightX * shift, y0, tgt[2] + fwdZ * dist - rightZ * shift], tgt, bounds);
+    const p1 = fitInsideBounds([tgt[0] + fwdX * dist + rightX * shift, y0, tgt[2] + fwdZ * dist + rightZ * shift], tgt, bounds);
+    const t0 = [tgt[0] - rightX * shift * 0.2, tgt[1], tgt[2] - rightZ * shift * 0.2];
+    const t1 = [tgt[0] + rightX * shift * 0.2, tgt[1], tgt[2] + rightZ * shift * 0.2];
+    return [mk(0, p0, t0, mm, "stop"), mk(D, p1, t1, mm, "stop")];
+  }
+
+  if (move === "crane-up") {
+    return [
+      mk(0, atPolar(baseAzimuth, dist * 0.92, Math.max(0.45, tgt[1] - 0.28)), tgt, mm, "stop"),
+      mk(D, atPolar(baseAzimuth, dist * 1.15, tgt[1] + 0.78), tgt, mm, "stop")
+    ];
+  }
+
+  if (move === "crane-down") {
+    return [
+      mk(0, atPolar(baseAzimuth, dist * 1.12, tgt[1] + 0.82), tgt, mm, "stop"),
+      mk(D, atPolar(baseAzimuth, dist * 0.9, Math.max(0.5, tgt[1] + 0.02)), tgt, mm, "stop")
+    ];
+  }
+
+  if (move === "top-down") {
+    const h0 = tgt[1] + Math.max(0.65, dist * 0.72);
+    const h1 = tgt[1] + Math.max(0.45, dist * 0.52);
+    const rOff = Math.max(0.18, dist * 0.24);
+    return [
+      mk(0, atPolar(baseAzimuth, rOff * 1.15, h0), tgt, mm, "stop"),
+      mk(D, atPolar(baseAzimuth, rOff * 0.85, h1), tgt, mm, "stop")
+    ];
+  }
+
+  if (move === "low-hero") {
+    const lowY = Math.max(0.42, tgt[1] - 0.34);
+    const lookUp = [tgt[0], tgt[1] + 0.06, tgt[2]];
+    return [
+      mk(0, atPolar(baseAzimuth - 0.08, dist * 1.12, lowY), lookUp, mm, "stop"),
+      mk(D, atPolar(baseAzimuth + 0.08, dist * 0.86, lowY + 0.06), lookUp, mm, "stop")
+    ];
+  }
+
+  if (move === "dolly-zoom") {
+    const mmStart = 24;
+    const mmEnd = 65;
+    const rStart = Math.max(0.75, dist * 0.65);
+    const rEnd = rStart * (mmEnd / mmStart);
+    return [
+      mk(0, atPolar(baseAzimuth, rStart, y0), tgt, mmStart, "stop"),
+      mk(D, atPolar(baseAzimuth, rEnd, y0), tgt, mmEnd, "stop")
+    ];
+  }
+
+  if (move === "round-trip") {
+    const b = targetB && targetB.length === 3 ? targetB : [tgt[0] - 0.3, Math.max(0.6, tgt[1] - 0.4), tgt[2] + 0.4];
+    const dClose = Math.min(dist, 1.05);
+    const pA1 = atPolar(baseAzimuth - 0.14, dClose, tgt[1] + 0.04);
+    const pA2 = atPolar(baseAzimuth - 0.16, dClose * 1.02, tgt[1] + 0.04);
+    const pB1 = fitInsideBounds([b[0] + Math.sin(baseAzimuth - 0.25) * (dClose * 0.78), b[1] + 0.34, b[2] + Math.cos(baseAzimuth - 0.25) * (dClose * 0.78)], b, bounds);
+    const pB2 = fitInsideBounds([b[0] + Math.sin(baseAzimuth - 0.22) * (dClose * 0.72), b[1] + 0.3, b[2] + Math.cos(baseAzimuth - 0.22) * (dClose * 0.72)], b, bounds);
+    const pMid = [
+      (pA2[0] + pB1[0]) * 0.5 - 0.12,
+      (pA2[1] + pB1[1]) * 0.5 + 0.04,
+      (pA2[2] + pB1[2]) * 0.5 + 0.05
+    ];
+    const tMid = [(tgt[0] + b[0]) * 0.5, (tgt[1] + b[1]) * 0.5, (tgt[2] + b[2]) * 0.5];
+    const pEnd = atPolar(baseAzimuth - 0.1, dClose, tgt[1] + 0.04);
+    return [
+      mk(0, pA1, tgt, mm, "stop"),
+      mk(D * 0.14, pA2, tgt, mm, "stop"),
+      mk(D * 0.28, fitInsideBounds(pMid, tMid, bounds), tMid, mm, "pass"),
+      mk(D * 0.42, pB1, b, mm, "stop"),
+      mk(D * 0.62, pB2, b, mm, "stop"),
+      mk(D * 0.76, fitInsideBounds(pMid, tMid, bounds), tMid, mm, "pass"),
+      mk(D * 0.9, pEnd, tgt, mm, "stop"),
+      mk(D, pEnd, tgt, mm, "stop")
+    ];
+  }
+
+  return [mk(0, atPolar(baseAzimuth, dist, y0), tgt, mm, "stop")];
+}

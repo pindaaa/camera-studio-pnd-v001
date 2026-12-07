@@ -9,6 +9,10 @@
 export const sceneInfo = {
   title: "Consultório SP · médica",
   character: "Médica",
+  focusTargets: {
+    doctor: { label: "Médica (rosto)", pos: [-0.02, 1.28, -0.48] },
+    desk: { label: "Mesa + Médica", pos: [0.0, 1.05, -0.2] }
+  },
   lookTargets: {
     laptop: { label: "Laptop", en: "her laptop screen", pos: [0.22, 0.86, -0.04] },
     phone: { label: "Celular", en: "the smartphone on the desk", pos: [-0.28, 0.77, 0.14] },
@@ -16,7 +20,7 @@ export const sceneInfo = {
     patient: { label: "Paciente (cadeira)", en: "the patient chair in front of the desk", pos: [0.58, 1.05, 1.02] }
   },
   toggles: [{ id: "phoneAlert", label: "Notificação no celular" }],
-  bounds: { minX: -3.5, maxX: 3.5, minZ: -2.4, maxZ: 3.8 },
+  bounds: { minX: -3.5, maxX: 3.5, minZ: -2.4, maxZ: 3.8, maxY: 3.05 },
   negativeHint: "no striped head, no white cartoon eyes, no magenta blocks, no flat grey geometry",
   legend: [
     "Cabeça listrada com 2 olhos brancos = rosto da médica (os olhos mostram para onde ela olha)",

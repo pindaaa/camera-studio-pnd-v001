@@ -599,31 +599,44 @@ function setLens(mm) {
   updateBadge();
   markDirty();
 }
+function getFocusTargets() {
+  const info = S.sceneInfo || {};
+  const list = [];
+  const seen = new Set();
+  for (const src of [info.focusTargets, info.lookTargets]) {
+    for (const [id, item] of Object.entries(src || {})) {
+      if (seen.has(id) || !item || !Array.isArray(item.pos)) continue;
+      seen.add(id);
+      list.push({ id, label: item.label || id, pos: item.pos });
+    }
+  }
+  const b = info.bounds || { minX: -2, maxX: 2, minZ: -2, maxZ: 2 };
+  list.push({ id: "__center__", label: "Centro da cena", pos: [(b.minX + b.maxX) / 2, 1.1, (b.minZ + b.maxZ) / 2] });
+  list.push({ id: "__current__", label: "Mira atual da câmera", pos: null });
+  return list;
+}
+function resolveFocusPos(id) {
+  if (id === "__current__") return currentPose().tgt.slice();
+  const found = getFocusTargets().find((t) => t.id === id);
+  return found && found.pos ? found.pos.slice() : [0, 1.1, 0];
+}
 function buildAimSelect() {
   const sel = $("#aimSelect");
   const opts = [`<option value="">Mirar em…</option>`];
-  for (const [id, lt] of Object.entries(S.sceneInfo.lookTargets || {})) {
-    opts.push(`<option value="${esc(id)}">${esc(lt.label || id)}</option>`);
+  for (const t of getFocusTargets()) {
+    if (t.id === "__current__") continue;
+    opts.push(`<option value="${esc(t.id)}">${esc(t.label)}</option>`);
   }
-  opts.push(`<option value="__center__">Centro da cena</option>`);
   sel.innerHTML = opts.join("");
 }
 function aimAtTarget(id) {
   if (!id || !S.sceneInfo) return;
-  let pt = null;
-  let label = "Centro da cena";
-  if (id === "__center__") {
-    const b = S.sceneInfo.bounds || { minX: -2, maxX: 2, minZ: -2, maxZ: 2 };
-    pt = [(b.minX + b.maxX) / 2, 1.15, (b.minZ + b.maxZ) / 2];
-  } else if (S.sceneInfo.lookTargets[id]) {
-    pt = S.sceneInfo.lookTargets[id].pos;
-    label = S.sceneInfo.lookTargets[id].label || id;
-  }
-  if (!pt) return;
+  const item = getFocusTargets().find((t) => t.id === id);
+  if (!item || !item.pos) return;
   enterFree();
-  S.free.tgt.fromArray(pt);
+  S.free.tgt.fromArray(item.pos);
   markDirty();
-  toast(`Mira em ${label}`);
+  toast(`Mira em ${item.label}`);
 }
 $("#aimSelect").addEventListener("change", (e) => {
   const id = e.target.value;
@@ -1150,6 +1163,50 @@ $("#tlScroll").addEventListener(
   { passive: false }
 );
 
+function applyTemplate({ targetId, targetBId, framing, move, asNewShot = false, autoPlay = false }) {
+  if (!S.plan) return;
+  const loc = RT.locateShot(S.plan, S.time);
+  const shotI = loc.index;
+  const duration = asNewShot ? 3.0 : S.plan.shots[shotI].duration;
+  const target = resolveFocusPos(targetId);
+  const targetB = targetBId ? resolveFocusPos(targetBId) : null;
+  const keys = RT.buildShotTemplate({
+    target,
+    targetB,
+    framing,
+    move,
+    duration,
+    bounds: S.sceneInfo && S.sceneInfo.bounds
+  });
+  const mv = RT.CAMERA_MOVES.find((m) => m.id === move);
+  const tgtItem = getFocusTargets().find((t) => t.id === targetId);
+  pushHistory();
+  let targetShotStart = loc.start;
+  if (asNewShot) {
+    const label = `${(mv && mv.label.split("(")[0].trim()) || "Plano"} · ${(tgtItem && tgtItem.label.split("(")[0].trim()) || ""}`.trim();
+    insertShot(shotI, {
+      id: newShotId(),
+      name: label,
+      duration,
+      exportSeconds: "auto",
+      notes: "",
+      keys
+    });
+    targetShotStart = RT.shotStarts(S.plan)[shotI + 1];
+  } else {
+    S.plan.shots[shotI].keys = keys;
+  }
+  S.camMode = "plan";
+  clearSel();
+  seek(targetShotStart, { toPlan: true });
+  changed();
+  if (autoPlay) {
+    $("#optLoopShot").checked = true;
+    setPlaying(true);
+  }
+  toast(`${asNewShot ? "Novo plano criado" : "Template aplicado"}: ${mv ? mv.label : move}`, 2400);
+}
+
 // ---------- inspetor ----------
 function renderInspector() {
   if (!S.plan) return;
@@ -1163,6 +1220,21 @@ function renderInspector() {
   const ids = targetIds();
   const prevTarget = ($("#lookTarget") && $("#lookTarget").value) || ids[0];
   const prevDur = ($("#lookDur") && $("#lookDur").value) || "0.5";
+  const focusList = getFocusTargets();
+  const prevTplTgt = ($("#tplTarget") && $("#tplTarget").value) || (focusList[0] && focusList[0].id) || "__center__";
+  const prevTplTgtB = ($("#tplTargetB") && $("#tplTargetB").value) || (focusList.find((x) => x.id === "phone") || focusList[1] || focusList[0]).id;
+  const prevTplFraming = ($("#tplFraming") && $("#tplFraming").value) || "medium";
+  const prevTplMove = ($("#tplMove") && $("#tplMove").value) || "orbit-left";
+  const needsB = !!(RT.CAMERA_MOVES.find((m) => m.id === prevTplMove) || {}).needsSecondTarget;
+  const moveCats = [...new Set(RT.CAMERA_MOVES.map((m) => m.cat))];
+  const moveOpts = moveCats
+    .map(
+      (cat) =>
+        `<optgroup label="${esc(cat)}">${RT.CAMERA_MOVES.filter((m) => m.cat === cat)
+          .map((m) => `<option value="${m.id}" ${prevTplMove === m.id ? "selected" : ""}>${esc(m.label)}</option>`)
+          .join("")}</optgroup>`
+    )
+    .join("");
   const looks = S.plan.actions.look.map((k, li) => ({ k, li })).sort((a, b) => a.k.t - b.k.t);
   const s0 = loc.start;
   const s1 = s0 + shot.duration;
@@ -1181,6 +1253,26 @@ function renderInspector() {
       <button data-act="shot-add" title="Cria um plano depois deste com a câmera atual">+ Plano depois</button>
       <button data-act="shot-dup">Duplicar</button>
       <button data-act="shot-del" class="danger" ${S.plan.shots.length < 2 ? "disabled" : ""}>Apagar</button>
+    </div>
+  </section>`;
+
+  h += `<section class="card">
+    <div class="card-h"><b>🎬 Templates de câmera</b><span class="muted small">1 clique</span></div>
+    <div class="grid2">
+      <label>Objeto principal<select id="tplTarget">${focusList
+        .map((t) => `<option value="${esc(t.id)}" ${prevTplTgt === t.id ? "selected" : ""}>${esc(t.label)}</option>`)
+        .join("")}</select></label>
+      <label>Enquadramento<select id="tplFraming">${RT.CAMERA_FRAMINGS.map(
+        (f) => `<option value="${f.id}" ${prevTplFraming === f.id ? "selected" : ""}>${esc(f.label)}</option>`
+      ).join("")}</select></label>
+    </div>
+    <label>Movimento<select id="tplMove" data-act="tpl-move-change">${moveOpts}</select></label>
+    <label id="tplTargetBWrap" class="${needsB ? "" : "hidden"}">2º objeto (vai e volta)<select id="tplTargetB">${focusList
+      .map((t) => `<option value="${esc(t.id)}" ${prevTplTgtB === t.id ? "selected" : ""}>${esc(t.label)}</option>`)
+      .join("")}</select></label>
+    <div class="row-btns">
+      <button data-act="tpl-apply" class="primary" title="Aplica o template no plano atual e dá Play">Aplicar em S${pad(i + 1)}</button>
+      <button data-act="tpl-new" title="Cria um plano novo logo depois com este template">+ Novo plano</button>
     </div>
   </section>`;
 
@@ -1258,6 +1350,12 @@ const inspector = $("#inspector");
 inspector.addEventListener("change", (e) => {
   const a = e.target.dataset.act;
   if (!a) return;
+  if (a === "tpl-move-change") {
+    const mv = RT.CAMERA_MOVES.find((m) => m.id === e.target.value);
+    const wrapB = $("#tplTargetBWrap");
+    if (wrapB) wrapB.classList.toggle("hidden", !(mv && mv.needsSecondTarget));
+    return;
+  }
   const shotI = curShotIndex();
   const shot = S.plan.shots[shotI];
   const v = e.target.value;
@@ -1293,7 +1391,16 @@ inspector.addEventListener("click", (e) => {
   if (a === "shot-add") addShotAfter(shotI);
   else if (a === "shot-dup") duplicateShot(shotI);
   else if (a === "shot-del") deleteShot(shotI);
-  else if (a === "key-go") {
+  else if (a === "tpl-apply" || a === "tpl-new") {
+    applyTemplate({
+      targetId: $("#tplTarget").value,
+      targetBId: $("#tplTargetB") ? $("#tplTargetB").value : null,
+      framing: $("#tplFraming").value,
+      move: $("#tplMove").value,
+      asNewShot: a === "tpl-new",
+      autoPlay: true
+    });
+  } else if (a === "key-go") {
     clearSel();
     S.selKey = shot.keys[j];
     seek(RT.shotStarts(S.plan)[shotI] + shot.keys[j].t);
@@ -1458,6 +1565,8 @@ async function doExport() {
 const vcam = createVCam({
   getPlan: () => S.plan,
   getSceneInfo: () => S.sceneInfo,
+  getFocusTargets,
+  applyTemplate,
   getFree: () => S.free,
   getTime: () => S.time,
   isPlaying: () => S.playing,
