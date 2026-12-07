@@ -9,11 +9,39 @@ const wrapAngle = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 const r3 = (v) => v.map((x) => Math.round(x * 1000) / 1000);
 
 const ZEE = new THREE.Vector3(0, 0, 1);
+const UP = new THREE.Vector3(0, 1, 0);
 const Q1 = new THREE.Quaternion(-Math.sqrt(0.5), 0, 0, Math.sqrt(0.5)); // -PI/2 em X
 const Q0 = new THREE.Quaternion();
 const EULER = new THREE.Euler();
 const DEV_Q = new THREE.Quaternion();
 const FWD_V = new THREE.Vector3();
+
+let xr8LoadPromise = null;
+function loadXR8() {
+  if (window.XR8 && window.XR8.XrController) return Promise.resolve(window.XR8);
+  if (xr8LoadPromise) return xr8LoadPromise;
+  xr8LoadPromise = new Promise((resolve, reject) => {
+    const finish = () => {
+      if (window.XR8 && window.XR8.XrController) resolve(window.XR8);
+      else if (window.XR8 && window.XR8.loadChunk) {
+        window.XR8.loadChunk("slam").then(() => resolve(window.XR8), reject);
+      } else {
+        reject(new Error("XR8 carregou sem módulo SLAM"));
+      }
+    };
+    window.addEventListener("xrloaded", finish, { once: true });
+    const s = document.createElement("script");
+    s.src = "./vendor/xr8/xr.js";
+    s.async = true;
+    s.dataset.preloadChunks = "slam";
+    s.onerror = () => {
+      xr8LoadPromise = null;
+      reject(new Error("Não foi possível carregar ./vendor/xr8/xr.js"));
+    };
+    document.head.appendChild(s);
+  });
+  return xr8LoadPromise;
+}
 
 function getScreenOrientationRad() {
   const angle =
@@ -82,8 +110,9 @@ export function createVCam(api) {
         <div id="vcamLenses" class="vcam-lenses"></div>
         <select id="vcamAim" title="Mirar em"></select>
         <button id="vcamGyroBtn" title="Usa o giroscópio do celular para girar a câmera">Giroscópio</button>
-        <button id="vcamZeroBtn" class="hidden" title="Recalibra a frente da câmera">Zerar frente</button>
-        <button id="vcamXrBtn" title="Andar fisicamente no ambiente (requer WebXR AR)">AR 6DoF</button>
+        <button id="vcamXrBtn" title="Caminhar fisicamente na cena usando a câmera traseira (Visual SLAM 6DoF, direto no Safari/Chrome)">🚶 Caminhar</button>
+        <button id="vcamScaleBtn" class="hidden" title="Multiplicador de distância dos seus passos na maquete">Passo: 1.5×</button>
+        <button id="vcamZeroBtn" class="hidden" title="Recalibra posição e frente da câmera">Zerar</button>
         <button id="vcamExitBtn" class="danger">✕ Sair</button>
       </div>
     </div>
@@ -143,11 +172,21 @@ export function createVCam(api) {
     recDur: 0,
     recSamples: [],
     recLastSample: -1,
-    xrSession: null,
-    xrRefSpace: null,
-    xrOriginPos: null,
-    xrBaseCamPos: null,
-    xrScale: 1.5
+    // Visual SLAM 6DoF (8th Wall self-hosted — funciona no Safari/Chrome do iPhone sem app!)
+    slamOn: false,
+    slamLoading: false,
+    slamCanvas: null,
+    slamCalibrated: false,
+    slamOriginPos: new THREE.Vector3(),
+    slamAlignQuat: new THREE.Quaternion(),
+    slamBaseCamPos: new THREE.Vector3(),
+    slamTargetPos: new THREE.Vector3(),
+    slamTargetDir: new THREE.Vector3(0, 0, -1),
+    slamSmoothPos: new THREE.Vector3(),
+    slamSmoothDir: new THREE.Vector3(0, 0, -1),
+    slamHasPose: false,
+    slamScales: [1.0, 1.5, 2.5, 4.0],
+    slamScaleIdx: 1
   };
 
   // ---------- controles de lente e mira ----------
@@ -180,6 +219,7 @@ export function createVCam(api) {
     if (!id) return;
     api.aimAtTarget(id);
     calibrateGyroNow();
+    if (state.slamOn) state.slamCalibrated = false;
   });
 
   // ---------- giroscópio ----------
@@ -230,13 +270,14 @@ export function createVCam(api) {
       return;
     }
     api.enterFree();
+    if (state.slamOn) stopSlam();
     state.gyroOn = true;
     state.gyroRaw = null;
     state.gyroCalibrated = false;
     calibrateGyroNow();
     window.addEventListener("deviceorientation", onDeviceOrientation, true);
     $v("#vcamGyroBtn").classList.add("on");
-    $v("#vcamZeroBtn").classList.remove("hidden");
+    updateSensorButtons();
     api.toast("Giroscópio ativo · mova o celular para mirar", 2400);
   }
 
@@ -245,70 +286,160 @@ export function createVCam(api) {
     state.gyroOn = false;
     window.removeEventListener("deviceorientation", onDeviceOrientation, true);
     $v("#vcamGyroBtn").classList.remove("on");
-    $v("#vcamZeroBtn").classList.add("hidden");
+    updateSensorButtons();
   }
 
-  // ---------- WebXR AR 6DoF (passos físicos quando suportado) ----------
-  async function toggleWebXR() {
-    if (state.xrSession) {
-      await state.xrSession.end().catch(() => {});
-      state.xrSession = null;
-      $v("#vcamXrBtn").classList.remove("on");
-      api.toast("AR 6DoF encerrado");
+  function updateSensorButtons() {
+    $v("#vcamZeroBtn").classList.toggle("hidden", !state.gyroOn && !state.slamOn);
+    $v("#vcamScaleBtn").classList.toggle("hidden", !state.slamOn);
+  }
+
+  // ---------- Visual SLAM 6DoF (8th Wall — caminhar fisicamente no Safari/Chrome do iPhone!) ----------
+  function calibrateSlamFromPose(rawPos, rawRot) {
+    const free = api.getFree();
+    const cur = camToYawPitch(free.pos, free.tgt);
+    state.focusDist = cur.dist;
+    state.slamBaseCamPos.copy(free.pos);
+    state.slamOriginPos.set(rawPos.x, rawPos.y, rawPos.z);
+    const q = new THREE.Quaternion(rawRot.x, rawRot.y, rawRot.z, rawRot.w);
+    const d = new THREE.Vector3(0, 0, -1).applyQuaternion(q).normalize();
+    const slamYaw = Math.atan2(-d.x, -d.z);
+    const alignYaw = wrapAngle(cur.yaw - slamYaw);
+    state.slamAlignQuat.setFromAxisAngle(UP, alignYaw);
+    state.slamSmoothPos.copy(free.pos);
+    state.slamTargetPos.copy(free.pos);
+    const initDir = free.tgt.clone().sub(free.pos).normalize();
+    state.slamSmoothDir.copy(initDir);
+    state.slamTargetDir.copy(initDir);
+    state.slamCalibrated = true;
+  }
+
+  function ensureSlamCanvas() {
+    if (state.slamCanvas) return state.slamCanvas;
+    const c = document.createElement("canvas");
+    c.id = "xr8SlamCanvas";
+    c.width = 320;
+    c.height = 240;
+    c.style.cssText = "position:fixed;left:-9999px;top:0;width:320px;height:240px;opacity:0;pointer-events:none;";
+    document.body.appendChild(c);
+    state.slamCanvas = c;
+    return c;
+  }
+
+  async function toggleSlam() {
+    if (state.slamOn) {
+      stopSlam();
+      api.toast("Caminhar 6DoF encerrado");
       return;
     }
-    if (!navigator.xr) {
-      api.toast("AR 6DoF (WebXR) bloqueado no Safari/Chrome do iOS. Use Giroscópio + polegar ou abra no WebXR Viewer.", 5000);
+    if (state.slamLoading) return;
+    if (window.isSecureContext === false) {
+      api.toast("Caminhar 6DoF exige HTTPS (use o link do GitHub Pages).", 4000);
       return;
     }
-    let supported = false;
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      api.toast("Este navegador não liberou acesso à câmera traseira.", 3800);
+      return;
+    }
+    // IMPORTANTE no iOS: pedir permissão de movimento/orientação SINCRONAMENTE no toque, antes de qualquer fetch!
     try {
-      supported = await navigator.xr.isSessionSupported("immersive-ar");
+      if (typeof DeviceOrientationEvent !== "undefined" && typeof DeviceOrientationEvent.requestPermission === "function") {
+        await DeviceOrientationEvent.requestPermission();
+      }
+      if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+        await DeviceMotionEvent.requestPermission();
+      }
     } catch (_) {}
-    if (!supported) {
-      api.toast("WebXR AR não disponível neste navegador. Use Giroscópio + polegar para andar na cena.", 4500);
-      return;
-    }
+
+    state.slamLoading = true;
+    const btn = $v("#vcamXrBtn");
+    btn.textContent = "Carregando…";
     try {
-      const session = await navigator.xr.requestSession("immersive-ar", {
-        optionalFeatures: ["dom-overlay", "local"],
-        domOverlay: { root }
-      });
-      state.xrSession = session;
-      state.xrOriginPos = null;
-      api.enterFree();
-      state.xrBaseCamPos = api.getFree().pos.clone();
-      state.xrRefSpace = await session.requestReferenceSpace("local");
-      $v("#vcamXrBtn").classList.add("on");
       stopGyro();
-      api.toast("AR 6DoF ativo · caminhe para mover a câmera!", 3000);
-      session.addEventListener("end", () => {
-        state.xrSession = null;
-        $v("#vcamXrBtn").classList.remove("on");
-      });
-      const onXRFrame = (_t, xrFrame) => {
-        if (!state.xrSession) return;
-        const pose = xrFrame.getViewerPose(state.xrRefSpace);
-        if (pose) {
-          const p = pose.transform.position;
-          const o = pose.transform.orientation;
-          if (!state.xrOriginPos) state.xrOriginPos = new THREE.Vector3(p.x, p.y, p.z);
-          const free = api.getFree();
-          const dx = (p.x - state.xrOriginPos.x) * state.xrScale;
-          const dy = (p.y - state.xrOriginPos.y) * state.xrScale;
-          const dz = (p.z - state.xrOriginPos.z) * state.xrScale;
-          free.pos.set(state.xrBaseCamPos.x + dx, Math.max(0.15, state.xrBaseCamPos.y + dy), state.xrBaseCamPos.z + dz);
-          const q = new THREE.Quaternion(o.x, o.y, o.z, o.w);
-          const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(q).normalize();
-          free.tgt.copy(free.pos).addScaledVector(dir, state.focusDist);
-          api.markDirty();
+      api.enterFree();
+      const XR8 = await loadXR8();
+      XR8.clearCameraPipelineModules();
+      XR8.XrController.configure({ disableWorldTracking: false, scale: "responsive" });
+      state.slamCalibrated = false;
+      state.slamHasPose = false;
+
+      const tmpDelta = new THREE.Vector3();
+      const tmpQ = new THREE.Quaternion();
+      const tmpDir = new THREE.Vector3();
+
+      XR8.addCameraPipelineModules([
+        XR8.GlTextureRenderer.pipelineModule(),
+        XR8.XrController.pipelineModule(),
+        {
+          name: "camera-studio-slam",
+          onCameraStatusChange: ({ status }) => {
+            if (status === "failed") {
+              stopSlam();
+              api.toast("Permissão da câmera negada ou câmera ocupada.", 4000);
+            }
+          },
+          onUpdate: ({ processCpuResult }) => {
+            if (!state.slamOn) return;
+            const reality = processCpuResult && processCpuResult.reality;
+            if (!reality || !reality.position || !reality.rotation) return;
+            const p = reality.position;
+            const r = reality.rotation;
+            if (!Number.isFinite(p.x) || !Number.isFinite(r.w)) return;
+            if (!state.slamCalibrated) {
+              calibrateSlamFromPose(p, r);
+              api.toast("Caminhar 6DoF ativo! Ande devagar pela sala.", 2800);
+            }
+            const sc = state.slamScales[state.slamScaleIdx];
+            tmpDelta.set(p.x - state.slamOriginPos.x, p.y - state.slamOriginPos.y, p.z - state.slamOriginPos.z);
+            tmpDelta.applyQuaternion(state.slamAlignQuat).multiplyScalar(sc);
+            state.slamTargetPos.copy(state.slamBaseCamPos).add(tmpDelta);
+            state.slamTargetPos.y = Math.max(0.12, state.slamTargetPos.y);
+
+            tmpQ.set(r.x, r.y, r.z, r.w);
+            tmpQ.premultiply(state.slamAlignQuat);
+            tmpDir.set(0, 0, -1).applyQuaternion(tmpQ).normalize();
+            state.slamTargetDir.copy(tmpDir);
+            state.slamHasPose = true;
+            api.markDirty();
+          }
         }
-        session.requestAnimationFrame(onXRFrame);
-      };
-      session.requestAnimationFrame(onXRFrame);
+      ]);
+
+      state.slamOn = true;
+      btn.classList.add("on");
+      btn.textContent = "🚶 6DoF ON";
+      updateSensorButtons();
+
+      const canvas = ensureSlamCanvas();
+      XR8.run({
+        canvas,
+        allowedDevices: XR8.XrConfig.device().ANY,
+        cameraConfig: { direction: XR8.XrConfig.camera().BACK },
+        ownRunLoop: true
+      });
     } catch (err) {
-      api.toast("Não foi possível iniciar AR 6DoF: " + err.message, 4000);
+      stopSlam();
+      api.toast("Não foi possível iniciar Caminhar 6DoF: " + (err && err.message ? err.message : String(err)), 4500);
+    } finally {
+      state.slamLoading = false;
+      if (!state.slamOn) btn.textContent = "🚶 Caminhar";
     }
+  }
+
+  function stopSlam() {
+    state.slamOn = false;
+    state.slamCalibrated = false;
+    state.slamHasPose = false;
+    try {
+      if (window.XR8) {
+        window.XR8.stop();
+        window.XR8.clearCameraPipelineModules();
+      }
+    } catch (_) {}
+    const btn = $v("#vcamXrBtn");
+    btn.classList.remove("on");
+    btn.textContent = "🚶 Caminhar";
+    updateSensorButtons();
   }
 
   // ---------- joystick de polegar (multi-touch) ----------
@@ -450,10 +581,21 @@ export function createVCam(api) {
   // ---------- botões ----------
   $v("#vcamGyroBtn").onclick = toggleGyro;
   $v("#vcamZeroBtn").onclick = () => {
-    calibrateGyroNow();
-    api.toast("Frente recalibrada");
+    if (state.slamOn) {
+      state.slamCalibrated = false;
+      api.toast("Origem 6DoF zerada na posição atual");
+    } else {
+      calibrateGyroNow();
+      api.toast("Frente recalibrada");
+    }
   };
-  $v("#vcamXrBtn").onclick = toggleWebXR;
+  $v("#vcamScaleBtn").onclick = () => {
+    state.slamScaleIdx = (state.slamScaleIdx + 1) % state.slamScales.length;
+    const sc = state.slamScales[state.slamScaleIdx];
+    $v("#vcamScaleBtn").textContent = `Passo: ${sc}×`;
+    if (state.slamOn) state.slamCalibrated = false;
+  };
+  $v("#vcamXrBtn").onclick = toggleSlam;
   $v("#vcamExitBtn").onclick = close;
   $v("#vcamPrev").onclick = () => {
     if (state.recording) finishTakeRec();
@@ -500,8 +642,16 @@ export function createVCam(api) {
     if (!state.active) return false;
     let moved = false;
 
-    // 1. Giroscópio suave
-    if (state.gyroOn && state.gyroRaw && state.gyroCalibrated && !api.isPlaying()) {
+    // 1. Visual SLAM 6DoF (posição física + orientação) ou Giroscópio 3DoF
+    if (state.slamOn && state.slamHasPose && !api.isPlaying()) {
+      const free = api.getFree();
+      const alpha = 1 - Math.exp(-SMOOTH_LEVELS[state.smoothKey].rate * dt);
+      state.slamSmoothPos.lerp(state.slamTargetPos, alpha);
+      state.slamSmoothDir.lerp(state.slamTargetDir, alpha).normalize();
+      free.pos.copy(state.slamSmoothPos);
+      free.tgt.copy(free.pos).addScaledVector(state.slamSmoothDir, state.focusDist);
+      moved = true;
+    } else if (state.gyroOn && state.gyroRaw && state.gyroCalibrated && !api.isPlaying()) {
       const free = api.getFree();
       const targetYaw = wrapAngle(state.gyroRaw.yaw + state.yawOffset);
       const targetPitch = clamp(state.gyroRaw.pitch + state.pitchOffset, -1.35, 1.35);
@@ -512,7 +662,7 @@ export function createVCam(api) {
       moved = true;
     }
 
-    // 2. Joystick de andar / orbitar + pedestal
+    // 2. Joystick de andar / orbitar + pedestal (também desloca a base quando SLAM 6DoF está ligado!)
     const speed = state.speeds[state.speedIdx] * 1.45 * dt;
     if ((state.joy.x !== 0 || state.joy.y !== 0 || state.pedestal !== 0) && !api.isPlaying()) {
       api.enterFree();
@@ -523,11 +673,13 @@ export function createVCam(api) {
         sph.theta -= state.joy.x * 1.35 * state.speeds[state.speedIdx] * dt;
         sph.radius = clamp(sph.radius * Math.exp(state.joy.y * 0.9 * state.speeds[state.speedIdx] * dt), 0.15, 30);
         off.setFromSpherical(sph);
+        const prevPos = free.pos.clone();
         free.pos.copy(free.tgt).add(off);
         if (state.pedestal !== 0) {
           free.pos.y += state.pedestal * speed * 0.7;
           free.tgt.y += state.pedestal * speed * 0.7;
         }
+        if (state.slamOn) state.slamBaseCamPos.add(free.pos.clone().sub(prevPos));
         calibrateGyroNow();
       } else {
         const fwd = free.tgt.clone().sub(free.pos);
@@ -541,6 +693,7 @@ export function createVCam(api) {
           .add(new THREE.Vector3(0, state.pedestal * speed * 0.7, 0));
         free.pos.add(delta);
         free.tgt.add(delta);
+        if (state.slamOn) state.slamBaseCamPos.add(delta);
       }
       moved = true;
     }
@@ -581,7 +734,7 @@ export function createVCam(api) {
     if (!state.active) return;
     if (state.recording) finishTakeRec();
     stopGyro();
-    if (state.xrSession) state.xrSession.end().catch(() => {});
+    stopSlam();
     state.active = false;
     document.body.classList.remove("vcam-open");
     root.classList.add("hidden");

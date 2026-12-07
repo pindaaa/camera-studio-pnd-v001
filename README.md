@@ -8,7 +8,7 @@ Diretor de câmera 3D para maquetes Three.js + exportação pronta pro Google Fl
   - Tela cheia em paisagem com **giroscópio real** + estabilizador (`Mão / Gimbal / Tripé`)
   - **Joystick de polegar** para **Andar** ou **Orbitar** na cena + pedestal (`subir / descer`) + troca de lente
   - **`+ Keyframe`** e **`● REC take`** (grava seu movimento ao vivo como keyframes suaves)
-  - Botão **`AR 6DoF`** (WebXR) pronto para navegadores compatíveis (Android Chrome ou WebXR Viewer no iOS)
+  - Botão **`🚶 Caminhar`** (Visual SLAM 6DoF via 8th Wall): usa a câmera traseira + giroscópio em segundo plano para **caminhar fisicamente pela sala** direto no Safari/Chrome do iPhone, sem instalar nenhum app!
 - **Exportação 100% no navegador (`upload_flow.zip`):**
   - Renderiza `blockout_completo.mp4`, 1 MP4 H.264 por plano esticado para 4s/5s, stills início/fim, `contact_sheet.png`, `PLANO.md` e `camera-plan.json`.
 - **Carregar cenas locais:** abra qualquer `scene.js` do seu computador direto no navegador sem precisar subir pro GitHub.
